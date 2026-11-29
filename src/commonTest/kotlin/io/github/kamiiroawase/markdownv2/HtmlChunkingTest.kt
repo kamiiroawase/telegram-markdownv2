@@ -427,6 +427,48 @@ class HtmlChunkingTest {
             assertTelegramHtmlParseable(chunk, "tripleNestedQuoteChunk")
         }
     }
+
+    @Test
+    fun quoteBehindListItemInsideQuoteDegradesInChunkedPieces() {
+        // The chunker's quote seam re-renders the flattened children — a list child through
+        // renderHtmlBlock, whose inQuote flag the seam used to drop: the item's quote took
+        // the wrapper path again and shipped <blockquote> nested inside the piece's own
+        // wrapper, the entity nesting the Bot API bars and the full render degrades.
+        //
+        // The shape must reach the DIRECT placement: a short list child (its own render is
+        // what the seam places into the wrapper) beside a long sibling INSIDE the quote
+        // (so the quote must split at all). A long list re-renders through its own seam
+        // instead, and a long paragraph OUTSIDE the quote lets the whole quote pack into
+        // one piece — an earlier transcription of this trigger did the latter and passed
+        // with the flag removed (the mutation sweep showed the test killed nothing)
+        val content = "> - > aaa\n>\n> 0123456789012345678901234567890123456789"
+        // Full render: one wrapper, the inner quote degraded to its paragraph
+        assertEquals(
+            "<blockquote>• aaa\n\n0123456789012345678901234567890123456789</blockquote>",
+            TelegramHtml.render(content),
+        )
+        for (limit in TelegramHtml.MIN_CHUNK_LENGTH..96) {
+            TelegramHtml.renderChunked(content, limit).forEach { chunk ->
+                assertTrue(chunk.length <= limit, "over-long chunk at $limit: $chunk")
+                // 0 is legitimate too — at a limit too small for the wrapper the whole
+                // quote flattens to text; more than one is the forbidden nesting
+                assertTrue(Regex("<blockquote").findAll(chunk).count() <= 1, "nested wrapper at $limit: $chunk")
+                assertTelegramHtmlParseable(chunk, "quoteInListItemInQuoteChunk at $limit")
+            }
+        }
+        // The direct placement itself, pinned exactly: at 55 the list child fits a
+        // wrapper alone (12 + 5 + 13) and the paragraph overflows into the next piece.
+        // Pre-fix the first piece read "<blockquote>• <blockquote>aaa</blockquote>
+        // </blockquote>" — the nested wrapper, 55 characters to the byte
+        assertEquals(
+            listOf(
+                "<blockquote>• aaa</blockquote>",
+                "<blockquote>012345678901234567890123456789</blockquote>",
+                "<blockquote>0123456789</blockquote>",
+            ),
+            TelegramHtml.renderChunked(content, 55),
+        )
+    }
 }
 
 // The plain-text view of rendered HTML, for the losslessness assertions: strips the

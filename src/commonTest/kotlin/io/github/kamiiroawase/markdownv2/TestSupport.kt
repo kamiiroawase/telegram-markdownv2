@@ -377,6 +377,9 @@ internal fun assertTelegramHtmlParseable(
 
             '&' -> {
                 val match = HTML_ENTITY.find(output.substring(index)) ?: fail("bare or malformed entity")
+                // the reference resolves to a visible character — a label made of entities
+                // ("&amp;") is not an empty one
+                anchorHasText = true
                 index += match.value.length
             }
 
@@ -431,6 +434,30 @@ internal fun sweepContents(): List<String> =
         add("- quoted aaaa bbbb\n- > cccc dddd eeee\n- > > ffff gggg")
         add("1. > aaaa bbbb cccc\n2. > ```\n   > code eeee\n   > ```")
         add("> | h1 | h2 |\n> | --- | --- |\n> | aaaa | bbbb |\n> | cccc | dddd |")
+        // A quoted paragraph whose inline formatting crosses its soft break: the quote seam's
+        // per-line split must keep the entity whole (flatten the piece) — pre-fix both halves
+        // shipped as unterminated entities Telegram rejects
+        add("> *span aaaa bbbb\n> ends cccc dddd*")
+        add("> [span aaaa\n> ends](https://e.com/eeee) tail ffff")
+        // A quote reached behind list structure INSIDE another quote: the HTML wrapper
+        // pair cannot nest, so the full render degrades the inner quote to its
+        // paragraphs, and every chunking/truncation seam that re-renders the flattened
+        // children must carry that context — a seam that dropped it shipped
+        // <blockquote> nested inside the wrapper, the entity nesting the Bot API bars
+        // (the MarkdownV2 and entities twins degrade or flatten by structure and are
+        // unaffected; their sweeps cross the same shapes for the budget arithmetic).
+        // A SHORT list child beside a long sibling: the quote must split, yet the list
+        // fits a piece whole — the direct-placement path that consumes the seam's own
+        // child render (an oversized child re-renders through its own seam instead) —
+        // in both placements, first in a piece and behind an earlier sibling
+        add("> - > aaaa bbbb\n>\n> cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm")
+        add("> cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm\n>\n> - > aaaa bbbb")
+        // An oversized list child: its own seam re-renders the items (fenced quote body
+        // inside one of them)
+        add("> 1. > aaaa bbbb cccc\n> 2. > ```\n>    > code eeee\n>    > ```\n> 3. > dddd")
+        // The footnote spelling is the one route the truncation seam takes into
+        // shrinkHtml's quote branch (chunking flattens footnote bodies to text)
+        add("> [^1]:\n>     > aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll")
         add("- | h1 | h2 |\n  | --- | --- |\n  | aaaa | bbbb |\n  | cccc | dddd |\n- tail")
         add("# " + "heading ".repeat(20))
         // Empty headings: no line group ever glues onto the marker lead, so the sweep

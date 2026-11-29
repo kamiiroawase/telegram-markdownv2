@@ -119,6 +119,45 @@ class HtmlTruncationTest {
     }
 
     @Test
+    fun quoteBehindListItemInsideQuoteDegradesWhenTruncated() {
+        // The truncation's quote seam re-renders the flattened children without the
+        // inQuote flag the full render carries: the item's quote took the wrapper path
+        // again and shipped <blockquote> nested inside the wrapper, the entity nesting
+        // the Bot API bars — the degrade the full render makes must survive the cut.
+        //
+        // The long sibling sits INSIDE the quote (the quote itself must overflow, or it
+        // packs whole and no seam runs) and the list child is short (placed whole from
+        // the seam's own render — the path that consumed the flag)
+        val content = "> - > aaa\n>\n> 0123456789012345678901234567890123456789"
+        // Budget 55 (56 less the ellipsis reserve), the wrapper leaving 30: the list
+        // child's 5 characters whole, the paragraph cut to the remaining 23. Pre-fix the
+        // list child rendered as "• <blockquote>aaa</blockquote>" — 30 characters, the
+        // whole inner budget — and the output was the nested wrapper itself
+        assertEquals(
+            "<blockquote>• aaa\n\n01234567890123456789012</blockquote>…",
+            TelegramHtml.render(content, 56),
+        )
+        val result = TelegramHtml.render(content, 56)
+        assertEquals(1, Regex("<blockquote").findAll(result).count(), "nested wrapper: $result")
+        assertTelegramHtmlParseable(result, "quoteInListItemInQuoteTruncation")
+    }
+
+    @Test
+    fun quoteBehindFootnoteInsideQuoteDegradesWhenTruncated() {
+        // The one route the flag threading initially missed: an oversized quote inside a
+        // footnote body inside the outer quote — shrinkHtml's BlockQuote branch re-entered
+        // the wrapper path (the footnote branch threads the ambient flag, but the quote
+        // branch dropped it) and shipped the nested <blockquote> the wrapper bars
+        val content = "> [^1]:\n>     > " + (1..40).joinToString(" ") { "word" }
+        val result = TelegramHtml.render(content, 70)
+        assertTrue(result.length <= 70, "over-long: $result")
+        assertEquals(1, Regex("<blockquote").findAll(result).count(), "nested wrapper: $result")
+        assertTrue(result.startsWith("<blockquote>[^1]:"), "degrade lost: $result")
+        assertTrue(result.endsWith("…"))
+        assertTelegramHtmlParseable(result, "quoteInFootnoteInQuoteTruncation")
+    }
+
+    @Test
     fun escapeUnitsNeverSplit() {
         val content = "a & b < c > d " + "tail ".repeat(2000)
         val result = TelegramHtml.render(content, 40)

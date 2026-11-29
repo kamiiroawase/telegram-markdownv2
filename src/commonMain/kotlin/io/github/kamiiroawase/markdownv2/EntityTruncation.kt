@@ -110,7 +110,14 @@ private fun shrinkEntity(
         }
 
         node is BlockQuote -> {
-            shrinkEntityQuote(node, budget, depth, retriable, options)
+            // A pathological quote chain recursed shrinkEntityQuote → shrinkEntity once per
+            // nesting level with no other bound; at the render depth cap the subtree degrades
+            // to truncated plain text — the same trade renderQuoteChild's cap fallback makes
+            if (depth + 1 >= MAX_RENDER_DEPTH) {
+                plainEntityQuotedTail(node, budget)
+            } else {
+                shrinkEntityQuote(node, budget, depth, retriable, options)
+            }
         }
 
         node is FootnoteDefinition -> {
@@ -249,6 +256,20 @@ private fun plainEntityListItem(
     appendPlainText(plain, item)
     val sb = StringBuilder(prefix)
     appendPlainTruncated(sb, plain.toString().trim(), remaining - prefix.length)
+    return EntityText(sb.toString(), emptyList())
+}
+
+// The depth-cap fallback of shrinkEntity's BlockQuote branch: the quote's plain text truncated
+// into the budget, no entities — the shape plainEntityListItem keeps for a nested list item
+private fun plainEntityQuotedTail(
+    node: Node,
+    budget: Int,
+): EntityText {
+    if (budget <= 0) return EntityText.EMPTY
+    val plain = StringBuilder()
+    appendPlainText(plain, node)
+    val sb = StringBuilder()
+    appendPlainTruncated(sb, plain.toString().trim(), budget)
     return EntityText(sb.toString(), emptyList())
 }
 

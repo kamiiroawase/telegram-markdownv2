@@ -16,13 +16,19 @@ import org.commonmark.node.OrderedList
 /**
  * Renders one block node through a fresh HtmlVisitor; nesting-depth capping happens
  * inside the visitor itself (renderChild for structure, enterInline for inline emphasis).
+ * [inQuote] reports that the render sits inside a blockquote wrapper, where a nested
+ * quote's own wrapper is the entity nesting the Bot API bars — it degrades to its
+ * paragraphs (see HtmlVisitor.inQuote). Unlike the MarkdownV2 kernel's inListItem this is
+ * contextual, not positional-free: a top-level list's quotes keep their wrappers, so the
+ * pipelines thread the flag from their quote seams instead of hardcoding it in the walk.
  */
 internal fun renderHtmlBlock(
     node: Node,
     depth: Int,
     options: RenderOptions,
+    inQuote: Boolean = false,
 ): String {
-    val visitor = HtmlVisitor(depth, options)
+    val visitor = HtmlVisitor(depth, options, inQuote = inQuote)
     node.accept(visitor)
     return visitor.output().trimEnd('\n')
 }
@@ -100,6 +106,7 @@ internal fun forEachHtmlListItem(
     list: Node,
     depth: Int,
     options: RenderOptions,
+    inQuote: Boolean,
     visit: (item: ListItem, prefix: String, body: String) -> Boolean,
 ) {
     val marker = plainListMarkerOf(list)
@@ -107,7 +114,10 @@ internal fun forEachHtmlListItem(
     while (item != null) {
         if (item is ListItem) {
             val prefix = marker()
-            val body = renderHtmlBlock(item, depth + 1, options)
+            // inQuote threads through: the item body renders in the list's own context,
+            // and a quote reached inside a wrapping quote must degrade exactly as the
+            // full render's renderChild makes it (see renderHtmlBlock)
+            val body = renderHtmlBlock(item, depth + 1, options, inQuote)
             if (body.isNotBlank() && !visit(item, prefix, body)) break
         }
         item = item.next

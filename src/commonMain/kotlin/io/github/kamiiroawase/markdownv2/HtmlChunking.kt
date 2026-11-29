@@ -35,7 +35,9 @@ internal fun chunkHtmlBlocks(
                 acc.appendRendered(separator + rendered)
             } else {
                 acc.flush()
-                chunkHtmlBlockInto(node, rendered, maxLength, depth, options, acc)
+                // Top level: no blockquote wrapper is open, so the block's own quotes
+                // keep theirs (inQuote = false)
+                chunkHtmlBlockInto(node, rendered, maxLength, depth, options, acc, inQuote = false)
             }
         }
         node = node.next
@@ -50,7 +52,7 @@ internal fun chunkHtmlBlock(
     options: RenderOptions,
 ): List<String> {
     val acc = ChunkAccumulator()
-    chunkHtmlBlockInto(node, renderHtmlBlock(node, depth, options), maxLength, depth, options, acc)
+    chunkHtmlBlockInto(node, renderHtmlBlock(node, depth, options), maxLength, depth, options, acc, inQuote = false)
     return acc.finish()
 }
 
@@ -67,6 +69,7 @@ private fun chunkHtmlBlockInto(
     depth: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    inQuote: Boolean,
 ) {
     when {
         node.isFenceWrappedBlock() -> {
@@ -74,7 +77,7 @@ private fun chunkHtmlBlockInto(
         }
 
         node is BulletList || node is OrderedList -> {
-            chunkHtmlList(node, maxLength, depth, options, acc)
+            chunkHtmlList(node, maxLength, depth, options, acc, inQuote)
         }
 
         node is BlockQuote -> {
@@ -252,8 +255,9 @@ private fun chunkHtmlList(
     depth: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    inQuote: Boolean,
 ) {
-    forEachHtmlListItem(list, depth, options) { _, prefix, body ->
+    forEachHtmlListItem(list, depth, options, inQuote) { _, prefix, body ->
         val full = applyPrefix(prefix, body)
         val separator = if (acc.current.isEmpty()) "" else "\n"
         if (acc.current.length + separator.length + full.length <= maxLength) {
@@ -307,7 +311,12 @@ private fun chunkHtmlQuote(
                 appendPlainText(plain, child)
                 escapeHtmlText(plain.toString().trimEnd('\n'))
             } else {
-                renderHtmlBlock(child, depth + 1, options)
+                // inQuote = true: the child renders inside this quote — a quote reached
+                // behind its list structure must degrade to paragraphs, the exact shape
+                // the full render's renderQuoteChild makes; re-rendering without the flag
+                // shipped the nested <blockquote> the wrapper bars (pre-fix the pieces
+                // diverged from the full render into entity nesting the server refuses)
+                renderHtmlBlock(child, depth + 1, options, inQuote = true)
             }
         if (rendered.isNotBlank()) children += child to rendered
     }
@@ -376,7 +385,9 @@ private fun chunkHtmlQuote(
                     val text = flattenTextOfHtml(node, depth + 1, options)
                     if (text.isNotBlank()) appendHtmlVerbatimChunks(text, innerLimit, temp)
                 } else {
-                    chunkHtmlBlockInto(node, rendered, innerLimit, depth + 1, options, temp)
+                    // The oversized child chunks inside this quote: the flag rides along,
+                    // so its own list items re-render with the quote's context
+                    chunkHtmlBlockInto(node, rendered, innerLimit, depth + 1, options, temp, inQuote = true)
                 }
                 val inner = temp.finish()
                 if (inner.isEmpty()) continue

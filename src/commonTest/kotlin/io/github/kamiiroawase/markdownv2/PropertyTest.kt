@@ -64,7 +64,7 @@ class PropertyTest {
     private fun randomContent(random: Random): String =
         buildString {
             repeat(random.nextInt(1, 10)) {
-                when (random.nextInt(12)) {
+                when (random.nextInt(14)) {
                     0 -> {
                         append(randomLine(random))
                     }
@@ -134,8 +134,38 @@ class PropertyTest {
                             .append(" |")
                     }
 
-                    else -> {
+                    11 -> {
+                        // A quoted paragraph whose emphasis or link crosses the soft break: the
+                        // quote seam's per-line split must keep the entity whole (flatten the
+                        // piece) — pre-fix both halves shipped as unterminated entities
+                        append(
+                            if (random.nextInt(2) == 0) {
+                                "> *span " + randomWord(random) + "\n> ends* " + randomWord(random)
+                            } else {
+                                "> [span " + randomWord(random) + "\n> ends](https://e.com/x) " + randomWord(random)
+                            },
+                        )
+                    }
+
+                    12 -> {
+                        // A raw HTML block (fence-wrapped in every format) among the
+                        // other blocks — this branch sat behind a dead else while the
+                        // generator drew from 13 values, and no document reached it
                         append("<div>\n").append(randomLine(random)).append("\n</div>")
+                    }
+
+                    // 13: nextInt(14) yields no other value, and an Int when needs the else
+                    else -> {
+                        // A quote behind list structure (or a footnote body) inside
+                        // another quote: Bot API rules bar blockquote nesting, so every
+                        // chunking/truncation seam that re-renders the flattened children
+                        // must keep the degrade the full render makes — pre-fix the HTML
+                        // seams shipped <blockquote> nested inside the wrapper
+                        if (random.nextInt(2) == 0) {
+                            append("> - > ").append(randomWord(random)).append("\n>\n> 1. > ").append(randomLine(random))
+                        } else {
+                            append("> [^1]:\n>     > ").append(randomLine(random))
+                        }
                     }
                 }
                 append("\n\n")
@@ -156,14 +186,18 @@ class PropertyTest {
 
             // Truncation at assorted limits
             for (limit in intArrayOf(1, 7, 40, 200, maxMessageLength)) {
+                val truncatedMd = MarkdownV2.render(content, limit)
                 assertTrue(
-                    MarkdownV2.render(content, limit).length <= limit,
+                    truncatedMd.length <= limit,
                     context("mdv2 truncate $limit"),
                 )
+                assertTelegramParseable(truncatedMd, context("mdv2 truncate $limit"))
+                val truncatedHtml = TelegramHtml.render(content, limit)
                 assertTrue(
-                    TelegramHtml.render(content, limit).length <= limit,
+                    truncatedHtml.length <= limit,
                     context("html truncate $limit"),
                 )
+                assertTelegramHtmlParseable(truncatedHtml, context("html truncate $limit"))
                 val truncated = TelegramEntities.render(content, limit)
                 assertTrue(truncated.text.length <= limit, context("entities truncate $limit"))
                 assertEntitiesValid(truncated, context("entities truncate $limit"))

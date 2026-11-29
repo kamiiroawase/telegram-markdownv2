@@ -58,6 +58,19 @@ private data class OpenRange(
     val nested: Boolean = false,
 )
 
+// The format entity types that may legally span blocks (code, links and custom emoji force-close
+// at every block boundary, so only these reach a child render still open) — the set
+// inheritedFormatTypes carries into child visitors for the same-type nesting guard
+// (internal: the entity-assembly normalization keys its same-type drop on the same set)
+internal val SPANNING_FORMAT_TYPES =
+    setOf(
+        MessageEntityType.BOLD,
+        MessageEntityType.ITALIC,
+        MessageEntityType.UNDERLINE,
+        MessageEntityType.STRIKETHROUGH,
+        MessageEntityType.SPOILER,
+    )
+
 /**
  * Renders the full AST to the entities protocol: plain display text plus formatting
  * ranges over it. The text carries no markup and needs no escaping — the whole class of
@@ -74,6 +87,12 @@ private data class OpenRange(
 internal class EntityVisitor(
     private val depth: Int = 0,
     private val options: RenderOptions = RenderOptions(),
+    // Format ranges the enclosing render still holds open — an unclosed input-HTML tag spans
+    // blocks, its formatting covers everything that follows, and a same-type tag inside a child
+    // render (a list item body, a quote child) must degrade to that outer range instead of
+    // nesting a second one: Telegram bars same-type entities from nesting, and the child
+    // visitor's own stack cannot see the parent's
+    private val inheritedFormatTypes: Set<MessageEntityType> = emptySet(),
 ) : AbstractVisitor() {
     private val sb = StringBuilder()
 
@@ -176,7 +195,11 @@ internal class EntityVisitor(
                 // the shape the MarkdownV2 twin ships (its completion lifts the separator
                 // before the closer emits)
                 val codeInside = entities.any { it.type == MessageEntityType.CODE && it.offset >= range.start }
-                if (!codeInside && isSingleEmojiFallback(sb.substring(range.start))) {
+                // The entities fallback region is plain text (this protocol escapes
+                // nothing): a backslash there is literal content, not the escape-pair
+                // opener the MarkdownV2 twin's region carries — escaped = false keeps a
+                // fallback like "\1️⃣" from reading as an escaped keycap
+                if (!codeInside && isSingleEmojiFallback(sb.substring(range.start), escaped = false)) {
                     var end = sb.length
                     while (end > range.start && sb[end - 1].isWhitespace()) end--
                     val length = end - range.start
@@ -196,6 +219,14 @@ internal class EntityVisitor(
 
             range.type == MessageEntityType.TEXT_LINK && regionIsBlank(range.start) -> {
                 degradeToBareUrl(range, range.url, pendingSeparator)
+            }
+
+            range.type == MessageEntityType.TEXT_LINK && !validTelegramLinkUrl(range.url) -> {
+                // A URL the Bot API's validator refuses cannot ship as text_link — the server
+                // answers the 400 "Entity URL … is invalid" (see validTelegramLinkUrl): the
+                // label text stays, the entity drops, the degrade the string formats' parsers
+                // make server-side when they silently skip such an entity. A blank label took
+                // the bare-URL degrade above, the display both string twins ship for it
             }
 
             else -> {
@@ -668,15 +699,46 @@ internal class EntityVisitor(
         sb.append("\n\n")
     }
 
+    // The twin of the MarkdownV2 visitor's onlyHreflessSentinelsOpen: whether the only
+    // link-shaped entries on the stack are empty-url sentinels — ranges that emit no entity and
+    // no text. A link degraded behind one is NOT actually nested inside any link entity, so its
+    // destination still owes the text when its label renders nothing; a real open link, a custom
+    // emoji's fallback or an open code range keep the documented label-only drop
+    private fun onlyHreflessSentinelsOpen(): Boolean =
+        openMarkdownLinks == 0 &&
+            codeDepth == 0 &&
+            openRanges.none { range ->
+                (range.type == MessageEntityType.TEXT_LINK && range.url.isNotEmpty() && !range.merged) ||
+                    range.type == MessageEntityType.CUSTOM_EMOJI
+            }
+
     override fun visit(link: Link) {
         val destination = link.destination.orEmpty()
-        // Telegram rejects text_link entities with an empty URL, and links cannot nest
-        // (a nested Link cannot come out of CommonMark parsing; the guard covers
-        // hand-built ASTs) — degrade to the link text alone in both cases. A link entity
-        // inside an open code range is equally illegal ("Pre and Code can't contain
-        // nested entities"): the label text stays, the link drops
+        // Telegram rejects text_link entities with an empty URL, and links cannot nest (a nested
+        // Link cannot come out of CommonMark parsing; the guard covers hand-built ASTs) — degrade
+        // to the link text alone in both cases. An invalid URL (validTelegramLinkUrl) takes the
+        // main path instead: the range pushes, and closeRange drops the entity while the label
+        // text ships — the blank-label bare-URL degrade included, exactly the shapes the string
+        // twins' parsers degrade server-side. A link entity inside an open code range is equally
+        // illegal ("Pre and Code can't contain nested entities"): the label text stays, the link
+        // drops
         if (destination.isEmpty() || linkEntityOpen() || codeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(link)
+            // See onlyHreflessSentinelsOpen: behind sentinels alone the degrade is nominal, and
+            // an empty-label link still ships its destination as text (rewound to the label's
+            // start, the trade the blank-label degradation makes); behind a real link, a custom
+            // emoji or code it drops with the label, the documented degrade. The label's own
+            // open ranges complete first — the main path's rule and the string twins' degrade
+            // shape: a range left open inside the label would survive the rewind below with
+            // its start clamped to the label's and format whatever text lands there (the
+            // destination, a later literalized tag) instead of the label it was opened for
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlank(start)) {
+                rewindTo(start)
+                sb.append(destination)
+            }
             return
         }
         val entrySeq = nextSeq++
@@ -717,10 +779,22 @@ internal class EntityVisitor(
                 return
             }
         }
-        // See visit(link): empty URL, nesting and open code ranges all degrade to the
-        // alt text alone
+        // See visit(link): empty URL, nesting and open code ranges all degrade to the alt text
+        // alone; an invalid URL takes the ordinary path (the range pushes, closeRange drops the
+        // entity) — behind href-less sentinels alone the destination still ships when the alt
+        // rendered nothing (see onlyHreflessSentinelsOpen)
         if (destination.isEmpty() || linkEntityOpen() || codeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(image)
+            // See visit(link): the alt's own open tags complete before the degrade tests —
+            // behind href-less sentinels alone the destination still ships when the alt
+            // rendered nothing
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlank(start)) {
+                rewindTo(start)
+                sb.append(destination)
+            }
             return
         }
         val entrySeq = nextSeq++
@@ -1041,7 +1115,9 @@ internal class EntityVisitor(
             )
             return
         }
-        // href="" is treated like a missing href: the empty URL degrades to plain text
+        // href="" is treated like a missing href; an invalid href still pushes the range —
+        // closeRange drops the entity (the label text ships) instead of emitting the 400 the
+        // server would answer
         val href = extractHref(parts.attrs)
         openRanges.addLast(
             OpenRange(
@@ -1078,7 +1154,21 @@ internal class EntityVisitor(
     // Markdown emphasis) degrades and the content joins the outer range, whose
     // formatting already covers it. Merged entries are no-output degradations, not
     // entities, and do not count
-    private fun formatRangeOpen(type: MessageEntityType): Boolean = openRanges.any { it.type == type && !it.merged }
+    private fun formatRangeOpen(type: MessageEntityType): Boolean =
+        openRanges.any { it.type == type && !it.merged } || type in inheritedFormatTypes
+
+    // The spanning format ranges this visitor holds open — the inherited set included: a
+    // grandchild render must degrade against the ANCESTOR's open range too (an <i> open in the
+    // document-level visitor spans a quote's list item's own child visitor), which is where a
+    // fresh same-type range used to slip in one level beneath the inheriting child
+    private fun openSpanningFormatTypes(): Set<MessageEntityType> {
+        val types = mutableSetOf<MessageEntityType>()
+        types += inheritedFormatTypes
+        for (range in openRanges) {
+            if (!range.merged && range.type in SPANNING_FORMAT_TYPES) types += range.type
+        }
+        return types
+    }
 
     // Whether the output region starting at [start] renders no visible text: empty or
     // whitespace only. The label callers check it immediately after the label's
@@ -1130,14 +1220,15 @@ internal class EntityVisitor(
 
     // Renders a nested block (quote body, list item) in a child visitor; at the depth
     // cap the subtree flattens to plain text (see MAX_RENDER_DEPTH). Trailing newlines
-    // are trimmed here — callers prepend their own prefixes and separators
+    // are trimmed here — callers prepend their own prefixes and separators. The child
+    // inherits the format ranges this visitor still holds open (see inheritedFormatTypes)
     private fun renderChild(node: Node): EntityText =
         if (depth + 1 >= MAX_RENDER_DEPTH) {
             val plain = StringBuilder()
             appendPlainText(plain, node)
             trimTrailingNewlines(EntityText(plain.toString(), emptyList()))
         } else {
-            val visitor = EntityVisitor(depth + 1, options)
+            val visitor = EntityVisitor(depth + 1, options, inheritedFormatTypes = openSpanningFormatTypes())
             visitor.visitChildren(node)
             trimTrailingNewlines(visitor.output())
         }
@@ -1152,7 +1243,7 @@ internal class EntityVisitor(
             appendPlainText(plain, node)
             trimTrailingNewlines(EntityText(plain.toString(), emptyList()))
         } else {
-            val visitor = EntityVisitor(depth + 1, options)
+            val visitor = EntityVisitor(depth + 1, options, inheritedFormatTypes = openSpanningFormatTypes())
             node.accept(visitor)
             trimTrailingNewlines(visitor.output())
         }

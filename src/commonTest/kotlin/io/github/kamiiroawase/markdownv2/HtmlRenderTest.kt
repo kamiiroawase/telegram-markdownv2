@@ -688,6 +688,30 @@ class HtmlRenderTest {
     }
 
     @Test
+    fun customEmojiCompoundFallbacksStayCustomEmojiHtml() {
+        // The MarkdownV2 twin's compound-fallback pin on this format's tag spelling: HTML
+        // escaping never touches a keycap base, so '#' and '*' arrive bare (the twin's
+        // label carries them escaped) and the single-emoji check must read them as
+        // keycap bases outright — pre-fix a bare "#️⃣" was rejected and the working
+        // custom emoji degraded to plain text
+        val fallbacks = listOf("😀", "👋🏽", "👨‍👩‍👧", "🇺🇸", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "#️⃣", "*️⃣")
+        for (fallback in fallbacks) {
+            val expected = """<tg-emoji emoji-id="5">$fallback</tg-emoji>"""
+            assertEquals(expected, TelegramHtml.render("![$fallback](tg://emoji?id=5)"), "fallback: ${'$'}fallback")
+            assertEquals(
+                expected,
+                TelegramHtml.render("""<tg-emoji emoji-id="5">$fallback</tg-emoji>"""),
+                "fallback: ${'$'}fallback",
+            )
+            assertTelegramHtmlParseable(expected, "compound fallback ${'$'}fallback")
+        }
+        // A backslash is literal content here, never an escape opener: "\1️⃣" is text
+        // followed by a keycap — the wrapper tags drop, the fallback ships as plain text
+        assertEquals("""\1️⃣""", TelegramHtml.render("![\\1️⃣](tg://emoji?id=5)"))
+        assertEquals("""\1️⃣""", TelegramHtml.render("""<tg-emoji emoji-id="5">\1️⃣</tg-emoji>"""))
+    }
+
+    @Test
     fun customEmojiImageSyntaxInsideLinkDegradesToAlt() {
         // Telegram links cannot nest: inside a link only the alt text survives
         assertEquals(
@@ -1098,5 +1122,83 @@ class HtmlRenderTest {
                 assertTelegramHtmlParseable(piece, "whitespaceFenceQuote")
             }
         }
+    }
+
+    // ---------- the twelfth audit round: footnote completions, quote-in-quote flattening ----------
+
+    @Test
+    fun footnoteHtmlBlockAfterUnclosedEmojiStaysParseable() {
+        // Code, anchor and custom-emoji tags from an earlier block complete at the footnote
+        // entry now — the children render straight into this visitor's buffer, and a
+        // completion firing inside them rewound offsets the label/body blank check had
+        // already recorded: the stale setLength cut the freshly emitted </pre> mid-tag
+        // ("</p", the unsupported-tag 400). The entities twin completes the same set at
+        // its footnote entry
+        val output = TelegramHtml.render("x<tg-emoji emoji-id=\"5\">\n\n[^1]: <u>")
+        assertEquals("xtg://emoji?id=5\n\n[^1]: <pre>&lt;u&gt;</pre>", output)
+        assertTelegramHtmlParseable(output, "footnoteAfterUnclosedEmoji")
+        // the unclosed-anchor twin of the same shape
+        val anchor = TelegramHtml.render("x<a href=\"https://e.com\">\n\n[^1]: <u>")
+        assertTelegramHtmlParseable(anchor, "footnoteAfterUnclosedAnchor")
+    }
+
+    @Test
+    fun quoteBehindListItemInsideQuoteFlattensToOneWrapper() {
+        // appendQuoteChildren flattens DIRECT quote children only; a quote behind list
+        // structure inside another quote used to bring its own wrapper — the nested
+        // blockquote entities Bot API formatting rules forbid (the library's own HTML
+        // validator rejects the shape). Inside a quote the inner wrapper flattens into
+        // the outer one, the same splice direct nesting takes
+        val output = TelegramHtml.render("> - > inner")
+        assertEquals("<blockquote>• inner</blockquote>", output)
+        assertTelegramHtmlParseable(output, "quoteInListItemInQuote")
+        // The flatten path keeps the wrapper path's block-level completion discipline: a
+        // code entity an earlier block of the same item holds open completes before the
+        // quote's paragraphs land — pre-fix the quote text rendered inside the code entity
+        // and a tag the quote opened sat nested inside it ("<b> inside <code>", the 400)
+        val afterCode = TelegramHtml.render("> - <code>x\n>   > <b>inner")
+        assertTelegramHtmlParseable(afterCode, "quoteInListItemAfterCode")
+        assertTrue(afterCode.indexOf("</code>") < afterCode.indexOf("<b>"), "the code entity swallowed the quote: $afterCode")
+        // the expandable spelling flattens alike — one wrapper, the outermost form wins
+        val expandable = TelegramHtml.render("<blockquote expandable>\n- > inner\n</blockquote>")
+        assertTrue(expandable.count { it == '<' } <= 2, "nested wrapper survived: $expandable")
+        assertTelegramHtmlParseable(expandable, "expandableQuoteInListItem")
+    }
+
+    @Test
+    fun degradedLinkBehindHreflessSentinelKeepsItsDestinationHtml() {
+        // See the MarkdownV2 twin's degradedLinkBehindHreflessSentinelKeepsItsDestination:
+        // behind an unclosed href-less <a> an empty-label link ships its destination as
+        // escaped text instead of dropping it
+        assertEquals("x  y /x", TelegramHtml.render("x <a> y [](/x)"))
+        assertTelegramHtmlParseable(TelegramHtml.render("x <a> y [](/x)"), "sentinelLinkDestinationHtml")
+
+        // The degrade completes the label's own tags first, then rewinds the blank label
+        // to the bare destination: the label's whitespace goes with it ("<b> </b> u"
+        // pre-fix), while content around the label — the input's own bold space here —
+        // is faithful output the degrade does not touch. The MarkdownV2 ("* *u") and
+        // entities (" u" + BOLD) twins pin the same region discipline
+        assertEquals("<b> </b>u", TelegramHtml.render("""<a><b> </b>[ ](u)</a>"""))
+        assertEquals("<b> </b>u", TelegramHtml.render("""<a><b> </b>![ ](u)</a>"""))
+
+        // An in-link tg-emoji in the sentinel's label counts as an open emoji for the
+        // sentinel test, so the destination drops with the label; its closer emits
+        // nothing and the href-less sentinel beneath is zero-output too, so the </a>
+        // literalizes — escaped text here (the "</a\>" the MarkdownV2 twin ships; the
+        // entities twin keeps the blank label's space, its text ships verbatim): the
+        // same degrade decision all three twins make, each in its format's own
+        // whitespace discipline
+        val blocked = TelegramHtml.render("""<a><tg-emoji emoji-id="5">[ ](u)</a>""")
+        assertEquals("&lt;/a&gt;", blocked)
+        assertTelegramHtmlParseable(blocked, "sentinelEmojiBlocksDestinationHtml")
+
+        // A tag opened INSIDE the degraded label completes before the rewind, so its
+        // balanced tags resolve away with the blank label and the sentinel's closer
+        // matches silently. Rewinding a still-open opener instead would cut the opener
+        // and strand its closer outside the rewound range — "u&lt;/a&gt;" closed by a
+        // </b> nothing opened, a tag pair Telegram rejects
+        assertEquals("u", TelegramHtml.render("""<a>[<b> ](u)</a>"""))
+        assertEquals("u", TelegramHtml.render("""<a>![<b> ](u)</a>"""))
+        assertTelegramHtmlParseable(TelegramHtml.render("""<a>[<b> ](u)</a>"""), "sentinelInnerTagCompletionHtml")
     }
 }

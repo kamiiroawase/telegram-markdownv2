@@ -270,25 +270,243 @@ internal fun tgEmojiUrlIdOf(destination: String): String? {
 }
 
 /**
+ * Whether [url] is a text_link URL the Bot API accepts — a faithful mirror of tdlib's
+ * LinkManager::check_link, the validator every explicitly submitted entity URL goes through
+ * server-side, where a refusal is the 400 "Entity URL … is invalid". Accepted: http:// and
+ * https:// (the host must contain a dot or be a bracketed IPv6 literal), tg://, ton:// and
+ * tonsite:// (host letters/digits with '-' and '_', plus '.' for tonsite; no userinfo or
+ * port), and — parse_url's default-protocol rule — a URL without an explicit "://", which
+ * parses as http and still needs the dotted host. The '@' userinfo split happens after the
+ * port scan, so a URL-shaped userinfo cannot mask a port parse — the split moves the dot-less
+ * remainder into the host check, which is why "mailto:user@host" draws the same "Wrong HTTP
+ * URL" refusal it does server-side. Everything else — tel:, javascript:, ftp://, relative
+ * paths, anchors, dot-less hosts — is what the string formats' parsers answer by silently
+ * dropping the entity; the entities pipeline degrades such a link to its label text instead
+ * of shipping the 400.
+ */
+internal fun validTelegramLinkUrl(url: String): Boolean {
+    var link = url
+    var isTg = false
+    var isTon = false
+    var isTonsite = false
+    when {
+        link.startsWith("tg:", ignoreCase = true) -> {
+            link = link.substring(3)
+            isTg = true
+        }
+
+        link.startsWith("ton:", ignoreCase = true) -> {
+            link = link.substring(4)
+            isTon = true
+        }
+
+        link.startsWith("tonsite:", ignoreCase = true) -> {
+            link = link.substring(8)
+            isTonsite = true
+        }
+    }
+    if ((isTg || isTon || isTonsite) && link.startsWith("//")) link = link.substring(2)
+    // tdlib checks this prefix (post special-scheme and "//" strip) in its tg/ton branch
+    val tgCandidate = link
+
+    // parse_url: the protocol is the run before the first of ":/?#@[]"; an explicit "://" must
+    // spell http or https — any other scheme (tel:, javascript:, ftp:// …) is "Unsupported URL
+    // protocol" — and without one the whole input parses as http with the default protocol
+    val protocolCut = link.indexOfFirst { it == ':' || it == '/' || it == '?' || it == '#' || it == '@' || it == '[' || it == ']' }
+    var explicitScheme: String? = null
+    if (protocolCut >= 0 && link.startsWith("://", protocolCut)) {
+        val scheme = link.substring(0, protocolCut).lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        explicitScheme = scheme
+        link = link.substring(protocolCut + 3)
+    }
+    // authority runs to the first '/', '?' or '#'; the query follows unvalidated (the server
+    // percent-encodes control characters into it, validating nothing else)
+    val queryCut = link.indexOfFirst { it == '/' || it == '?' || it == '#' }
+    val authority = if (queryCut >= 0) link.substring(0, queryCut) else link
+
+    // the port scan stops at the last ':', ']' or '@' — an '@' right of the last ':' is a
+    // userinfo and prevents any port parsing (parse_url, verbatim)
+    var host = authority
+    var userinfo = ""
+    var specifiedPort = 0
+    var scanIndex = authority.length - 1
+    while (scanIndex > 0 && authority[scanIndex] != ':' && authority[scanIndex] != ']' && authority[scanIndex] != '@') scanIndex--
+    if (scanIndex > 0 && authority[scanIndex] == ':') {
+        var portSlice = authority.substring(scanIndex + 1)
+        while (portSlice.length > 1 && portSlice[0] == '0') portSlice = portSlice.substring(1)
+        // The server parses the port with to_integer_safe<int>: ASCII digits only, the
+        // result round-tripped against the slice — a sign never survives ("Wrong port
+        // number" for "-5" through the port < 0 bound, a round-trip failure for "+80",
+        // Unicode digits read as no number at all). Kotlin's toIntOrNull is looser on all
+        // three: it parses "-5" and "+80" and reads non-ASCII digits through
+        // Character.digit — and the negative slipped past the bounds below, shipping a
+        // port the server refuses (the one escape the earlier "identical" audit claimed)
+        if (portSlice.isEmpty() || portSlice.any { it !in '0'..'9' }) return false
+        val port = portSlice.toIntOrNull()
+        if (port == null || port <= 0 || port > 65535) return false
+        specifiedPort = port
+        host = authority.substring(0, scanIndex)
+    }
+    val atPos = host.lastIndexOf('@')
+    if (atPos >= 0) {
+        userinfo = host.substring(0, atPos)
+        host = host.substring(atPos + 1)
+    }
+    if (host.isEmpty() || host == ".") return false
+    val isIpv6 = host.length >= 2 && host.startsWith("[") && host.endsWith("]")
+    if (isIpv6) {
+        // parse_url hands the bracketed host to IPAddress::init_ipv6_port, whose
+        // inet_pton(AF_INET6) the C library answers — and refuses the URL on a miss; the
+        // charset check alone would accept shapes that parser rejects (the empty bracket
+        // "[]", oversized groups, more groups than fit), so the bracket content gets the
+        // inet_pton grammar here (see isValidIpv6Literal)
+        if (!isValidIpv6Literal(host.substring(1, host.length - 1))) return false
+    } else {
+        if (!isValidUrlAuthorityPart(host, allowColon = false)) return false
+        if (!isValidUrlAuthorityPart(userinfo, allowColon = true)) return false
+    }
+    if (isTg || isTon || isTonsite) {
+        if (specifiedPort != 0 || userinfo.isNotEmpty() || isIpv6) return false
+        if (explicitScheme == "https") return false
+        if (tgCandidate.startsWith("http://", ignoreCase = true)) return false
+        for (char in host) {
+            val isAlnum = char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9'
+            if (!isAlnum && char != '-' && char != '_' && !(isTonsite && char == '.')) return false
+        }
+        return true
+    }
+    if (host.indexOf('.') < 0 && !isIpv6) return false
+    return true
+}
+
+// check_url_part of parse_url: RFC 3986/7230 unreserved characters plus a few sub-delims,
+// percent-escapes as pairs of hex digits, plain UTF-8 (>= 0x80) allowed as-is; anything else
+// rejects the URL server-side
+private fun isValidUrlAuthorityPart(
+    part: String,
+    allowColon: Boolean,
+): Boolean {
+    var index = 0
+    while (index < part.length) {
+        val char = part[index]
+        if (char.code >= 0x80) {
+            index++
+            continue
+        }
+        val allowed =
+            char.isLetterOrDigit() || char == '.' || char == '-' || char == '_' || char == '!' ||
+                char == '$' || char == ',' || char == '~' || char == '*' || char == '\'' ||
+                char == '(' || char == ')' || char == ';' || char == '&' || char == '+' ||
+                char == '=' || (allowColon && char == ':')
+        if (allowed) {
+            index++
+            continue
+        }
+        if (char == '%' && index + 2 < part.length && isHexDigit(part[index + 1]) && isHexDigit(part[index + 2])) {
+            index += 3
+            continue
+        }
+        return false
+    }
+    return true
+}
+
+private fun isHexDigit(char: Char): Boolean = char in '0'..'9' || char in 'a'..'f' || char in 'A'..'F'
+
+// The bracket content of an IPv6 literal host, in the C library's inet_pton(AF_INET6)
+// grammar (the parser the server hands it to): 1-4 hex digits per group, at most one "::"
+// run, which must stand for at least one zero group — so no more than 7 explicit groups
+// around it (8 without a run) — and an embedded IPv4 dotted quad only as the final
+// group (it counts as two), its octets in inet_pton(AF_INET)'s strict form: 1-3 digits,
+// no leading zero, at most 255. A charset-only check accepted shapes that parser refuses
+// — the empty bracket "[]", oversized or overflowing group runs — and each refusal
+// server-side is the 400 this validator exists to prevent
+internal fun isValidIpv6Literal(text: String): Boolean {
+    if (text.isEmpty()) return false
+    val compression = text.indexOf("::")
+    if (compression >= 0 && text.indexOf("::", compression + 1) >= 0) return false
+    val left = if (compression >= 0) text.substring(0, compression) else text
+    val right = if (compression >= 0) text.substring(compression + 2) else null
+    var groups = 0
+    if (left.isNotEmpty()) {
+        groups = ipv6GroupCount(left, ipv4TailAllowed = right == null)
+        if (groups == -1) return false
+    }
+    if (right != null && right.isNotEmpty()) {
+        val rightGroups = ipv6GroupCount(right, ipv4TailAllowed = true)
+        if (rightGroups == -1) return false
+        groups += rightGroups
+    }
+    return if (compression >= 0) groups <= 7 else groups == 8
+}
+
+// Groups on one side of the compression run; -1 marks a shape no group can spell (a
+// stray single ':' leaves an empty part, an oversized or dotted group fails its branch)
+private fun ipv6GroupCount(
+    side: String,
+    ipv4TailAllowed: Boolean,
+): Int {
+    val parts = side.split(':')
+    var count = 0
+    for ((index, part) in parts.withIndex()) {
+        if (part.isEmpty()) return -1
+        val groupCount =
+            if (ipv4TailAllowed && index == parts.size - 1 && part.indexOf('.') >= 0) {
+                ipv4QuadGroupCount(part)
+            } else if (part.length in 1..4 && part.all(::isHexDigit)) {
+                1
+            } else {
+                -1
+            }
+        if (groupCount == -1) return -1
+        count += groupCount
+    }
+    return count
+}
+
+// The dotted-quad tail of an IPv4-embedded literal: four ASCII-digit octets of 1-3
+// digits, no leading zero, each 0-255 — two IPv6 groups when well-formed
+private fun ipv4QuadGroupCount(part: String): Int {
+    val octets = part.split('.')
+    if (octets.size != 4) return -1
+    for (octet in octets) {
+        if (octet.isEmpty() || octet.length > 3 || octet.any { it !in '0'..'9' }) return -1
+        if (octet.length > 1 && octet[0] == '0') return -1
+        if (octet.toIntOrNull() !in 0..255) return -1
+    }
+    return 2
+}
+
+/**
  * Best-effort check that a custom emoji fallback region spells exactly one regular
  * emoji — the shape Telegram requires (a custom_emoji entity must wrap one emoji; the
  * server silently ignores anything else, so shipping the syntax would lose the
- * formatting intent without any error). [label] is the already-rendered label region
- * (this visitor's escaped output): every escape pair is literal content, so only a
- * keycap base may arrive escaped and any other escaped char is text. Errs inclusive —
- * a false acceptance costs the same silent ignore the degrade would, while a false
- * rejection drops a working custom emoji, so the pictographic base set is generous
- * (whole U+1F000-1FAFF plus the classic BMP emoji blocks). One cluster means one base
- * with optional VS16/skin-tone modifiers, ZWJ-joined further bases (family emoji and
- * the like), one keycap form (base + FE0F? + 20E3), one regional-indicator pair (a
- * flag), or one subdivision-flag tag sequence (1F3F4 + tags + cancel tag).
+ * formatting intent without any error). [label] is the already-rendered label region:
+ * in the MarkdownV2 output every escape pair is literal content, so only a keycap base
+ * may arrive escaped and any other escaped char is text — [escaped] tells whether that
+ * escaping applies. The entities and HTML twins render plain/HTML-escaped regions where
+ * a backslash is literal content: there the escape-pair reading would false-accept a
+ * keycap spelled "\\1" + FE0F + 20E3, and conversely every keycap base is bare — the
+ * '#' and '*' bases the MarkdownV2 label carries escaped ("\#️⃣") are ordinary
+ * characters there, and must read as bases outright or the working custom emoji is
+ * dropped. Errs inclusive — a false acceptance costs the same
+ * silent ignore the degrade would, while a false rejection drops a working custom
+ * emoji, so the pictographic base set is generous (whole U+1F000-1FAFF plus the classic
+ * BMP emoji blocks). One cluster means one base with optional VS16/skin-tone modifiers,
+ * ZWJ-joined further bases (family emoji and the like), one keycap form (base + FE0F? +
+ * 20E3), one regional-indicator pair (a flag), or one subdivision-flag tag sequence
+ * (1F3F4 + tags + cancel tag).
  */
-internal fun isSingleEmojiFallback(label: String): Boolean {
+internal fun isSingleEmojiFallback(
+    label: String,
+    escaped: Boolean = true,
+): Boolean {
     // The region may carry surrounding whitespace the entity does not count — a space
     // around the fallback, or the block separator still pending at output time
     val trimmed = label.trim()
     if (trimmed.isEmpty()) return false
-    val end = emojiClusterEnd(trimmed, 0)
+    val end = emojiClusterEnd(trimmed, 0, escaped)
     // -1 (no cluster at all) never equals a non-empty label's length; a shorter end
     // means a second cluster or trailing text followed the one cluster
     return end == trimmed.length
@@ -299,19 +517,25 @@ internal fun isSingleEmojiFallback(label: String): Boolean {
 private fun emojiClusterEnd(
     label: String,
     start: Int,
+    escaped: Boolean,
 ): Int {
     if (start >= label.length) return -1
 
     // An escape pair is literal content: among the keycap bases only the digit never
     // escapes ('#' and '*' are MarkdownV2 specials), so an escaped char must be one of
     // the three bases with the enclosing keycap mark behind it
-    if (label[start] == '\\') {
+    if (escaped && label[start] == '\\') {
         if (start + 1 >= label.length) return -1
         val base = label[start + 1]
         if (base !in '0'..'9' && base != '#' && base != '*') return -1
         return keycapEnd(label, start + 2)
     }
-    if (label[start] in '0'..'9') return keycapEnd(label, start + 1)
+    // The digit never escapes, so it is a bare base in either region; '#' and '*' are
+    // bare bases only where nothing escapes (the plain-text twins' regions) — in a
+    // MarkdownV2 label they always arrive as the escape pair above
+    if (label[start] in '0'..'9' || (!escaped && (label[start] == '#' || label[start] == '*'))) {
+        return keycapEnd(label, start + 1)
+    }
 
     val codePoint = labelCodePointAt(label, start)
     if (codePoint == 0x1F3F4) {
@@ -620,7 +844,14 @@ internal class Visitor(
                         entity.codeDelimiter != CodeDelimiter.LOUD -> {
                             // MERGED and SUPPRESSED code entries never emit their
                             // backtick — completing them must not either, or the glue
-                            // they avoided at open time reappears at the completion point
+                            // they avoided at open time reappears at the completion point.
+                            // A MERGED entry owns a depth unit (its open took one); it
+                            // releases the unit here so the counter stays honest for the
+                            // arms below — the blank-label anchor degradation escapes by
+                            // this counter, and a code context that no longer exists
+                            // would leave the URL's '.' and '=' unescaped ("Character
+                            // '.' is reserved"). A SUPPRESSED entry never took one
+                            if (entity.codeDelimiter == CodeDelimiter.MERGED) htmlCodeDepth--
                         }
 
                         entity.silent -> {
@@ -628,18 +859,20 @@ internal class Visitor(
                             // its completion emits no closer either
                         }
 
-                        entity.marker == "`" && sb.substring(entity.openPosition).trimEnd('\n').isEmpty() -> {
-                            // An empty code entity (an unclosed <code> with no content,
-                            // or one whose only content dropped out — a lone comment):
-                            // emitting the closer would glue `` against the opener, an
-                            // empty entity Telegram rejects — rewind the opener instead;
-                            // the tags carried no visible text, so nothing is lost. The
-                            // depth unit goes back too, so the trim below stops honoring
-                            // a code entity that no longer exists. Trailing newlines are
-                            // block separators appended after the children (never code
-                            // the entity displays), so they do not count as content —
-                            // unlike the matched-close and boundary paths, which run
-                            // mid-children and compare positions exactly
+                        entity.marker == "`" && sb.substring(entity.openPosition).trimEnd().isEmpty() -> {
+                            // An empty code entity (an unclosed <code> with no content, or one
+                            // whose only content dropped out — a lone comment, whitespace the
+                            // final trim strips anyway): emitting the closer would glue ``
+                            // against the opener, an empty entity Telegram rejects — rewind the
+                            // opener instead; the tags carried no visible text, so nothing is
+                            // lost. The depth unit goes back too: entries completing after this
+                            // one in the loop below (an anchor's bare-URL degradation) escape by
+                            // the remaining stack, and a code context that no longer exists
+                            // would leave the URL's '.' and '=' unescaped — Telegram answers
+                            // "Character '.' is reserved". Whitespace-only counts as empty here
+                            // (the body trim below strips it at depth zero, which would strand
+                            // the closer as a fresh empty entity), unlike the mid-children
+                            // completion paths, which compare positions exactly
                             htmlCodeDepth--
                             sb.setLength(entity.openPosition - 1)
                         }
@@ -1291,6 +1524,19 @@ internal class Visitor(
         sb.append("\n```\n\n")
     }
 
+    // Whether the only link-shaped entries on the stack are href-less sentinels — anchors that
+    // emit nothing and never form a link on the wire. A link degraded behind one is NOT actually
+    // nested inside any link entity, so its destination still owes the output when its label
+    // renders nothing (pre-fix the URL vanished entirely there). A real open link, a custom
+    // emoji's fallback or an open code entity keep the documented label-only drop (the twins'
+    // degrade, pinned cross-format)
+    private fun onlyHreflessSentinelsOpen(): Boolean =
+        openMarkdownLinks == 0 &&
+            htmlCodeDepth == 0 &&
+            openEntities.none { entity ->
+                entity is OpenAnchor && ((entity.url.isNotEmpty() && !entity.nested) || entity.emoji)
+            }
+
     override fun visit(link: Link) {
         val destination = link.destination.orEmpty()
         // Telegram rejects link entities with an empty URL, and links cannot nest (a nested
@@ -1300,7 +1546,23 @@ internal class Visitor(
         // entities"): the label text stays, the link drops — the degradation the HTML
         // and entities twins make of the shape (their codeDepth guards)
         if (destination.isEmpty() || linkEntityOpen() || htmlCodeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(link)
+            // See onlyHreflessSentinelsOpen: behind sentinels alone the degrade is nominal, and
+            // an empty-label link still ships its destination as escaped text (the trade the
+            // blank-label branch below makes); behind a real link, a custom emoji or code it
+            // drops with the label, the documented degrade
+            // Whatever HTML opened inside the label closes first — the main path's rule: a
+            // closer left open would land after the destination and wrap it, and matched
+            // pairs' balanced markers resolve away in the blank test, so completing before
+            // it leaves the region rewind-safe — the degrade ships the bare destination
+            // instead of the region's invisible marker noise
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlankResolvingMarkers(start)) {
+                sb.setLength(start)
+                sb.append(escapeTextInContext(destination))
+            }
             return
         }
         val entrySeq = nextSeq++
@@ -1384,7 +1646,17 @@ internal class Visitor(
             }
         }
         if (destination.isEmpty() || linkEntityOpen() || htmlCodeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(image)
+            // See visit(link): behind href-less sentinels alone an alt that rendered nothing
+            // still ships its destination as escaped text instead of dropping it — completing
+            // the label's own open tags first keeps the rewind strand-free (see visit(link))
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlankResolvingMarkers(start)) {
+                sb.setLength(start)
+                sb.append(escapeTextInContext(destination))
+            }
             return
         }
         val entrySeq = nextSeq++

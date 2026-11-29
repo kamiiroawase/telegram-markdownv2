@@ -200,7 +200,10 @@ public object MarkdownV2 {
      * flattened piece drops because the server rejects blank messages. A structural
      * marker — a list marker or heading hashes — is the one further casualty: it drops at
      * limits too small to hold the marker beside a first content unit, so the body text
-     * (which never drops) fits. [maxLength] of 1 or
+     * (which never drops) fits. A quoted piece whose inline formatting crosses one of its
+     * line breaks (an emphasis, link or code span straddling a soft break) flattens to
+     * quoted escaped text — splitting per line would ship both halves as entities Telegram
+     * rejects. [maxLength] of 1 or
      * less
      * returns the full render as a single chunk (chunking needs room for at least one
      * escaped character); unknown block/inline node types from third-party extensions

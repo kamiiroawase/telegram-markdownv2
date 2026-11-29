@@ -240,7 +240,8 @@ private fun appendCodeContent(
  * drops — leaving the code the block displayed. A content line carrying fewer units than
  * [depth] strips what is there; one starting with its own '>' keeps it (only the
  * wrapping quote's markers strip). Unterminated, the rest of the string is content.
- * Returns the index at the closing fence line's newline (or the end).
+ * Returns the index at the closing fence line's newline (or the end) — or, when text
+ * rides the closing line, right after the marker (see closeFenceLineEnd).
  */
 private fun skipPre(
     rendered: String,
@@ -255,11 +256,9 @@ private fun skipPre(
     if (rendered.startsWith("```", first.contentFrom)) {
         // The first line after the open fence was already its close — an empty pre (the
         // shape only garbage input carries; this library renders an empty fence with a
-        // blank middle line). The closing fence line drops whole, prefix included, the
-        // same trade the loop below makes for any later closing fence
-        var closeEnd = first.contentFrom
-        while (closeEnd < rendered.length && rendered[closeEnd] != '\n') closeEnd++
-        return closeEnd
+        // blank middle line). The closing fence drops whole, prefix included, the same
+        // trade the loop below makes for any later closing fence
+        return closeFenceLineEnd(rendered, first.contentFrom)
     }
     sb.append(first.context)
     index = first.contentFrom
@@ -267,9 +266,7 @@ private fun skipPre(
         if (rendered[index] == '\n') {
             val prefix = scanLinePrefix(rendered, index + 1, depth)
             if (rendered.startsWith("```", prefix.contentFrom)) {
-                index = prefix.contentFrom
-                while (index < rendered.length && rendered[index] != '\n') index++
-                return index
+                return closeFenceLineEnd(rendered, prefix.contentFrom)
             }
             sb.append('\n').append(prefix.context)
             index = prefix.contentFrom
@@ -391,12 +388,20 @@ private fun scanLineStart(
     val prefix = scanLinePrefix(rendered, from, Int.MAX_VALUE)
     sb.append(prefix.context)
     val content = prefix.contentFrom
-    val index =
-        if (rendered.startsWith("```", content)) {
-            skipPre(rendered, content, prefix.quoteDepth, sb)
-        } else {
-            content
-        }
+    if (!rendered.startsWith("```", content)) {
+        return LineStart(content, prefix.quoteDepth)
+    }
+    val index = skipPre(rendered, content, prefix.quoteDepth, sb)
+    // A clean close lands on the closing line's '\n' (or the end of the string): the main
+    // scan takes that newline and measures the next line itself. Text riding the closing
+    // line (see closeFenceLineEnd) resumes mid-line instead, on a line this scan never
+    // measured — an entity opening there inherits the quote depth of the line it is
+    // actually on, not the opening fence line's. The two agree in this library's own
+    // output (both lines of one quote body); arbitrary input can differ
+    if (index < rendered.length && rendered[index] != '\n') {
+        val lineStart = rendered.lastIndexOf('\n', index - 1) + 1
+        return LineStart(index, scanLinePrefix(rendered, lineStart, Int.MAX_VALUE).quoteDepth)
+    }
     return LineStart(index, prefix.quoteDepth)
 }
 
@@ -583,4 +588,101 @@ private fun appendLabelText(
     }
     reopenUnmatched(sb, openMarkers)
     return index
+}
+
+// Consumes the closing fence line of a pre block: the marker itself drops, and so does
+// trailing whitespace when the line carries nothing else (whitespace that could never
+// display anyway) — but anything beyond (the truncation ellipsis appended right after the
+// fence close, or text on arbitrary input) returns to the main scan as inline text from
+// right after the marker, the whitespace included: the deformat's arbitrary-input promise
+// is losslessness, and a dropped separator would glue the riding text onto the content
+private fun closeFenceLineEnd(
+    rendered: String,
+    from: Int,
+): Int {
+    var index = from + 3
+    while (index < rendered.length && (rendered[index] == ' ' || rendered[index] == '\t')) index++
+    return if (index >= rendered.length || rendered[index] == '\n') index else from + 3
+}
+
+/**
+ * Whether splitting [piece] — this library's rendered MarkdownV2, one quote child's chunked
+ * sub-piece — at its line breaks keeps every entity whole: no code span, link label/URL, fence or
+ * emphasis marker run may straddle a boundary, or the per-line pieces would ship halves Telegram
+ * rejects ("Can't find end of the entity"). The scan mirrors the deformat's resolution rules —
+ * escape pairs are literal, '`' toggles a code span, '[' … '](' … ')' is a link, marker runs pair
+ * through [matchMarkerRun] — and fence-marker lines pair through the chunking pipeline's
+ * isFenceMarkerLine, the same pairing its fence regrouping applies (a paired fence's interior
+ * boundaries are that path's to keep whole). Uncertain shapes resolve to false — the caller
+ * flattens the piece, which is always valid.
+ */
+internal fun splitsCleanlyPerLine(piece: String): Boolean {
+    val lines = piece.lines()
+    val markers = ArrayDeque<OpenMarker>()
+    val literals = StringBuilder()
+    var inCodeSpan = false
+    var inLabel = false
+    var inUrl = false
+    var inFence = false
+    for ((lineIndex, line) in lines.withIndex()) {
+        if (inFence) {
+            if (isFenceMarkerLine(line)) inFence = false
+        } else if (isFenceMarkerLine(line)) {
+            inFence = true
+        } else {
+            var position = 0
+            while (position < line.length) {
+                val char = line[position]
+                when {
+                    char == '\\' && position + 1 < line.length -> {
+                        position += 2
+                    }
+
+                    inUrl -> {
+                        // the url scan resolves escapes; anything but the closing ')' is text
+                        if (char == ')') inUrl = false
+                        position++
+                    }
+
+                    char == '`' -> {
+                        inCodeSpan = !inCodeSpan
+                        position++
+                    }
+
+                    char == '[' && !inCodeSpan -> {
+                        inLabel = true
+                        position++
+                    }
+
+                    char == ']' && !inCodeSpan -> {
+                        if (inLabel && position + 1 < line.length && line[position + 1] == '(') {
+                            inLabel = false
+                            inUrl = true
+                        } else {
+                            // a ']' with no '(' behind it ends the label as literal text
+                            // (appendLinkText's degradation)
+                            inLabel = false
+                        }
+                        position++
+                    }
+
+                    (char == '_' || char == '*' || char == '~' || char == '|') && !inCodeSpan -> {
+                        var run = 1
+                        while (position + run < line.length && line[position + run] == char) run++
+                        matchMarkerRun(markers, char, run, 0, literals)
+                        position += run
+                    }
+
+                    else -> {
+                        position++
+                    }
+                }
+            }
+        }
+        // a boundary the fence regrouping does not own must not cut an open entity
+        if (lineIndex + 1 < lines.size && !inFence && (inCodeSpan || inLabel || inUrl || markers.isNotEmpty())) {
+            return false
+        }
+    }
+    return !inFence && !inCodeSpan && !inLabel && !inUrl && markers.isEmpty()
 }

@@ -99,6 +99,12 @@ private class OpenAnchorTag(
 internal class HtmlVisitor(
     private val depth: Int = 0,
     private val options: RenderOptions = RenderOptions(),
+    // Whether this render sits inside a blockquote wrapper: Bot API formatting rules bar
+    // blockquote entities from nesting, so a quote reached behind list structure inside another
+    // quote degrades to its paragraphs (the outer wrapper covers them) instead of bringing a
+    // second wrapper — the flattening appendQuoteChildren applies to DIRECT quote children only,
+    // this closes the list-item gap
+    private val inQuote: Boolean = false,
 ) : AbstractVisitor() {
     private val sb = StringBuilder()
 
@@ -189,14 +195,16 @@ internal class HtmlVisitor(
             sb.append(escapeHtmlText(entity.url))
             return
         }
-        if (entity.url != null && !isSingleEmojiFallback(sb.substring(contentStart))) {
+        if (entity.url != null && !isSingleEmojiFallback(sb.substring(contentStart), escaped = false)) {
             // The fallback must be exactly one regular emoji (see isSingleEmojiFallback):
             // anything else is an entity the server silently ignores, so the wrapper tags
             // drop and the fallback content ships as it rendered — inner tags included,
             // the exact degrade the MarkdownV2 twin makes of the shape (its opener
             // deleteRange) and the entities twin's never-opened range. Escaped content
             // (&amp; and friends) and tag-bearing regions are never an emoji cluster, so
-            // the check reads the escaped region as-is
+            // the check reads the escaped region as-is; escaped = false — HTML escaping
+            // never escapes a backslash, so one here is literal content, not the escape
+            // pair the MarkdownV2 twin's region carries
             sb.deleteRange(entity.openStart, entity.openStart + entity.openLength)
             return
         }
@@ -299,6 +307,21 @@ internal class HtmlVisitor(
     // pair is no quote at all (the MarkdownV2 render keeps a bare ">" marker there — the
     // marker is the quote's whole output)
     override fun visit(blockQuote: BlockQuote) {
+        if (inQuote) {
+            // See the constructor's inQuote: a quote behind list structure inside another quote
+            // cannot bring its own wrapper (blockquote entities can't nest) — its paragraphs
+            // join this level's wrapper as plain blocks, exactly the splice appendQuoteChildren
+            // applies to direct quote children. The completion runs before the content lands:
+            // the paragraphs append straight into this visitor's buffer, and a code entity (or
+            // anchor/custom-emoji tag) an earlier block of the same item still holds open would
+            // swallow them — the wrapper path's own block-level discipline
+            val pieces = mutableListOf<String>()
+            appendQuoteChildren(blockQuote, pieces, 0)
+            if (pieces.isEmpty()) return
+            completeOpenInlineCodeAndAnchorTags()
+            sb.append(pieces.joinToString("\n\n")).append("\n\n")
+            return
+        }
         val pieces = mutableListOf<String>()
         appendQuoteChildren(blockQuote, pieces, 0)
         if (pieces.isEmpty()) return
@@ -614,10 +637,15 @@ internal class HtmlVisitor(
                 // The definition keeps its place in the document (Telegram message text
                 // is linear): label spelled back out, content rendered as the blocks it
                 // wraps — the same visible shape the unextended parse shows. The label
-                // escapes like the reference's does, and a code tag from an earlier
-                // block completes first — the label and blocks are structure and block
-                // content, neither may sit inside inline code
-                completeOpenInlineCodeTags()
+                // escapes like the reference's does, and code, anchor and custom-emoji
+                // tags from an earlier block complete HERE, before the label — the
+                // children render straight into this visitor's buffer, and a completion
+                // firing inside them (every block-emitting child completes the same set)
+                // rewinds offsets the label/body blank check below has already recorded:
+                // pre-fix the rewind stranded stale positions and setLength cut a freshly
+                // emitted </pre> mid-tag ("unsupported tag <p"). The entities twin
+                // completes the same set at its footnote entry
+                completeOpenInlineCodeAndAnchorTags()
                 val start = sb.length
                 sb.append(escapeHtmlText("[^${customBlock.label}]: "))
                 val bodyStart = sb.length
@@ -652,6 +680,19 @@ internal class HtmlVisitor(
         sb.append("</pre>\n\n")
     }
 
+    // The twin of the MarkdownV2 visitor's onlyHreflessSentinelsOpen: whether the only link-
+    // shaped entries on the stack are href-less sentinels — tags that emit nothing and never
+    // form a link on the wire. A link degraded behind one is NOT actually nested inside any
+    // link entity, so its destination still owes the output when its label renders nothing; a
+    // real open link, a custom emoji or an open code entity keep the documented label-only drop
+    private fun onlyHreflessSentinelsOpen(): Boolean =
+        openMarkdownLinks == 0 &&
+            codeDepth == 0 &&
+            openTags.none { tag ->
+                (tag is OpenAnchorTag && tag.url.isNotEmpty() && !tag.nested) ||
+                    (tag is OpenInlineTag && tag.tag == "tg-emoji")
+            }
+
     override fun visit(link: Link) {
         val destination = link.destination.orEmpty()
         // Telegram rejects link entities with an empty URL, and links cannot nest (a nested
@@ -660,7 +701,22 @@ internal class HtmlVisitor(
         // entity is equally illegal ("Pre and Code can't contain nested entities"): the
         // label text stays, the link drops
         if (destination.isEmpty() || linkEntityOpen() || codeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(link)
+            // See onlyHreflessSentinelsOpen: behind sentinels alone the degrade is nominal, and
+            // an empty-label link still ships its destination as escaped text; behind a real
+            // link, a custom emoji or code it drops with the label, the documented degrade.
+            // Whatever HTML opened inside the label closes first — the main path's rule: a
+            // closer left open would land after the destination and wrap it, and matched
+            // pairs' balanced tags resolve away in the blank test, so completing before it
+            // leaves the region rewind-safe — the degrade ships the bare destination
+            // instead of the region's invisible tag noise
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlankResolvingTags(start)) {
+                sb.setLength(start)
+                sb.append(escapeHtmlText(destination))
+            }
             return
         }
         val entrySeq = nextSeq++
@@ -732,9 +788,20 @@ internal class HtmlVisitor(
             }
         }
         // See visit(link): empty URL, nesting and open code entities all degrade to the
-        // alt text alone
+        // alt text alone — behind href-less sentinels alone the destination still ships
+        // when the alt rendered nothing (see onlyHreflessSentinelsOpen)
         if (destination.isEmpty() || linkEntityOpen() || codeDepth > 0) {
+            val entrySeq = nextSeq++
+            val start = sb.length
             visitChildren(image)
+            // See visit(link): behind href-less sentinels alone an alt that rendered nothing
+            // still ships its destination as escaped text instead of dropping it — completing
+            // the label's own open tags first keeps the rewind strand-free (see visit(link))
+            completeOpenedAfter(entrySeq)
+            if (destination.isNotEmpty() && onlyHreflessSentinelsOpen() && regionIsBlankResolvingTags(start)) {
+                sb.setLength(start)
+                sb.append(escapeHtmlText(destination))
+            }
             return
         }
         val entrySeq = nextSeq++
@@ -1148,14 +1215,15 @@ internal class HtmlVisitor(
     // Renders a nested block (quote body, list item) in a child visitor; at the depth cap
     // the subtree flattens to plain text, escaped like every other text this visitor
     // emits (see MAX_RENDER_DEPTH). Trailing newlines are trimmed here — callers prepend
-    // their own prefixes and separators
+    // their own prefixes and separators. The in-quote state propagates (see the
+    // constructor's inQuote)
     private fun renderChild(node: Node): String =
         if (depth + 1 >= MAX_RENDER_DEPTH) {
             val plain = StringBuilder()
             appendPlainText(plain, node)
             escapeHtmlText(plain.toString().trimEnd('\n'))
         } else {
-            val visitor = HtmlVisitor(depth + 1, options)
+            val visitor = HtmlVisitor(depth + 1, options, inQuote = inQuote)
             visitor.visitChildren(node)
             visitor.output().trimEnd('\n')
         }
@@ -1165,14 +1233,14 @@ internal class HtmlVisitor(
     // visit(blockQuote) flattens nested quotes into its own level (Bot API formatting
     // rules say blockquote entities can't nest) — so every child this renders is a
     // non-quote block. Depth capping, escaping and trailing-newline trimming match
-    // renderChild
+    // renderChild; the children render inside this quote, so the flag turns on
     private fun renderQuoteChild(node: Node): String =
         if (depth + 1 >= MAX_RENDER_DEPTH) {
             val plain = StringBuilder()
             appendPlainText(plain, node)
             escapeHtmlText(plain.toString().trimEnd('\n'))
         } else {
-            val visitor = HtmlVisitor(depth + 1, options)
+            val visitor = HtmlVisitor(depth + 1, options, inQuote = true)
             node.accept(visitor)
             visitor.output().trimEnd('\n')
         }

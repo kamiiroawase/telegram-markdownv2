@@ -369,4 +369,30 @@ class PlainTextTest {
         // A non-blank fallback never surfaces the internal URL beside the text
         assertEquals("😀", plain("![😀](tg://emoji?id=5)"))
     }
+
+    @Test
+    fun fenceCloseLineRidingTextStaysLossless() {
+        // Text riding a closing fence line (garbage input, or the truncation ellipsis)
+        // returns to the main scan from right after the marker, whitespace included —
+        // the arbitrary-input losslessness promise; only a clean trailing-whitespace
+        // line drops whole
+        assertEquals("a\nxa junk", MarkdownV2.toPlainText("a\n```\nxa\n``` junk"))
+        assertEquals("a\nxa", MarkdownV2.toPlainText("a\n```\nxa\n```   "))
+    }
+
+    @Test
+    fun fenceCloseRidingTextMeasuresItsOwnLine() {
+        // The riding text resumes mid-line on a line the line-start scan never measured,
+        // so an entity opening there inherits the quote depth of the line it is actually
+        // on — not the opening fence line's, which arbitrary input can differ from. Here
+        // the closing fence line is unquoted while the opening one sat in a quote: the
+        // code span the riding text opens treats its continuation line as depth 0 and
+        // keeps the '>' the depth-1 reading stripped (pre-fix it inherited the 1)
+        assertEquals("code x\n> y", MarkdownV2.toPlainText("> ```\n> code\n``` `x\n> y`"))
+        // This library's own output never differs: both lines of a quoted fence sit at
+        // one level, so the ellipsis riding a quoted fence close resumes at that level
+        // and an entity opening in the text after it still strips the quote markers (the
+        // space between the marker and the span is the riding text's own content)
+        assertEquals("abc x\ny", MarkdownV2.toPlainText("> ```\n> abc\n> ``` `x\n> y`"))
+    }
 }

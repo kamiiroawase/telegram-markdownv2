@@ -23,9 +23,12 @@ import org.commonmark.node.SoftLineBreak
  *
  * Unlike the MarkdownV2 pipeline there is no in-list-item degradation (an HTML
  * <blockquote> is a wrapper tag, not a line-prefix grammar, so quotes inside list items
- * truncate with their formatting intact), and quotes need no re-shrink retry: the
- * wrapper is a fixed overhead counted in the budget, where the line prefixes of the
- * MarkdownV2 quote add per-line cost that only shows up after packing.
+ * truncate with their formatting intact) — the one exception is a quote reached behind
+ * list structure inside another quote: the wrapper pair cannot nest, so [inQuote] threads
+ * the wrapper context down to the re-rendered item bodies (see renderHtmlBlock). Quotes
+ * need no re-shrink retry: the wrapper is a fixed overhead counted in the budget, where
+ * the line prefixes of the MarkdownV2 quote add per-line cost that only shows up after
+ * packing.
  */
 internal fun renderHtmlBlocks(
     first: Node?,
@@ -33,6 +36,7 @@ internal fun renderHtmlBlocks(
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    inQuote: Boolean = false,
 ): String {
     if (budget <= 0) return ""
 
@@ -51,7 +55,7 @@ internal fun renderHtmlBlocks(
         val remaining = budget - parts.length - separator.length
         if (remaining <= 0) break
 
-        val block = renderHtmlBlock(node, depth, options)
+        val block = renderHtmlBlock(node, depth, options, inQuote)
         // The blank-render skip: the block's own visitors emit no separator for a
         // nothing-render, and this walk must not reintroduce one on its behalf —
         // chunkHtmlBlocks makes the same skip
@@ -65,7 +69,7 @@ internal fun renderHtmlBlocks(
             glueNext = node is TaskListItemMarker
             node = node.next
         } else {
-            val shrunk = shrinkHtml(node, remaining, depth, retriable, options)
+            val shrunk = shrinkHtml(node, remaining, depth, retriable, options, inQuote)
             if (shrunk.isNotEmpty()) {
                 parts.append(separator).append(shrunk)
             }
@@ -89,7 +93,7 @@ internal fun truncateHtmlBlock(
     if (budget <= 0) return ""
     val block = renderHtmlBlock(node, 0, options)
     if (block.length <= budget) return block
-    return shrinkHtml(node, budget, 0, retriable = true, options)
+    return shrinkHtml(node, budget, 0, retriable = true, options, inQuote = false)
 }
 
 // Recursion on the truncation path is structurally bounded: retriable is true only at the
@@ -104,6 +108,7 @@ private fun shrinkHtml(
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    inQuote: Boolean,
 ): String =
     when {
         node.isFenceWrappedBlock() -> {
@@ -111,22 +116,26 @@ private fun shrinkHtml(
         }
 
         node is BulletList || node is OrderedList -> {
-            shrinkHtmlList(node, budget, depth, retriable, options)
+            shrinkHtmlList(node, budget, depth, retriable, options, inQuote)
         }
 
         node is BlockQuote -> {
-            shrinkHtmlQuote(node, budget, depth, retriable, options)
+            // The ambient flag threads through: a quote reached inside another wrapper
+            // degrades to its paragraphs instead of wrapping a second time (the only
+            // route here is a footnote body inside the outer quote)
+            shrinkHtmlQuote(node, budget, depth, retriable, options, inQuote)
         }
 
         node is FootnoteDefinition -> {
             // See the MarkdownV2 twin: the label prefix glues onto the shrunken child
             // chain; the label is arbitrary source text, so the prefix escapes like the
-            // visitor's own emission does
+            // visitor's own emission does. The body renders in the ambient context — a
+            // quote inside it degrades when this chain sits inside a wrapper
             val prefix = escapeHtmlText("[^${node.label}]: ")
             if (prefix.length >= budget) {
                 ""
             } else {
-                prefix + renderHtmlBlocks(node.firstChild, budget - prefix.length, depth, retriable, options)
+                prefix + renderHtmlBlocks(node.firstChild, budget - prefix.length, depth, retriable, options, inQuote)
             }
         }
 
@@ -203,12 +212,13 @@ private fun shrinkHtmlList(
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    inQuote: Boolean,
 ): String {
     val items = StringBuilder()
-    forEachHtmlListItem(list, depth, options) { item, prefix, body ->
+    forEachHtmlListItem(list, depth, options, inQuote) { item, prefix, body ->
         val separator = if (items.isEmpty()) "" else "\n"
         val remaining = budget - items.length - separator.length
-        val content = fitHtmlListItem(item, body, prefix, remaining, depth, retriable, options)
+        val content = fitHtmlListItem(item, body, prefix, remaining, depth, retriable, options, inQuote)
         if (content == null) {
             false
         } else {
@@ -232,6 +242,14 @@ private fun shrinkHtmlList(
  * and per-level retries in nested contexts explode exponentially (deeply nested lists can
  * hang). When a nested level ([retriable] false) does not fit, the item degrades outright
  * to escaped plain text — again without dropping lines; the output is always valid HTML.
+ *
+ * [inQuote] is the ambient wrapper context for the re-shrink below, threaded for
+ * completeness rather than reach: the loop runs on [retriable] alone, and the one caller
+ * that passes the flag true (shrinkHtmlQuote) also passes retriable false — no blockquote
+ * wrapper is ever open while the loop runs, so the flag has no observable effect today
+ * (removing it is the one mutation of the threading no test can catch). It stays so the
+ * thread has no hole: should a retriable route ever open up inside a quote, the flag is
+ * already right, where a hard-coded false would be the nested-wrapper bug again.
  */
 private fun fitHtmlListItem(
     item: ListItem,
@@ -241,6 +259,7 @@ private fun fitHtmlListItem(
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    inQuote: Boolean,
 ): String? {
     if (prefix.length >= remaining) return null
     val full = applyPrefix(prefix, body)
@@ -250,7 +269,7 @@ private fun fitHtmlListItem(
     var budget = remaining - prefix.length
     while (budget > 0) {
         val shrunk =
-            renderHtmlBlocks(item.firstChild, budget, depth + 1, retriable = false, options).trim()
+            renderHtmlBlocks(item.firstChild, budget, depth + 1, retriable = false, options, inQuote).trim()
         if (shrunk.isEmpty()) return null
         val prefixed = applyPrefix(prefix, shrunk)
         if (prefixed.length <= remaining) return prefixed
@@ -311,15 +330,25 @@ internal fun flattenedQuoteChildren(
 // fixed overhead counted up front — no per-line cost outside the budget, so unlike the
 // MarkdownV2 shrinkQuoteTail no re-shrink retry exists here: the arithmetic is exact the
 // first time. Children walk the flattened chain (see flattenedQuoteChildren) — a nested
-// quote never brings its own wrapper into this one
+// quote never brings its own wrapper into this one. [inQuote] reports the quote sits
+// inside another wrapper (Bot API rules bar blockquote nesting): the wrapper pair is
+// skipped entirely and the children pack as the plain blocks the full render's inQuote
+// degrade emits — the one route here is an oversized quote inside a footnote body inside
+// the outer quote, which shrinkHtml reaches with the ambient flag
 private fun shrinkHtmlQuote(
     quote: BlockQuote,
     budget: Int,
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    inQuote: Boolean,
 ): String {
-    val (quoteOpen, quoteClose) = htmlQuoteTagsOf(quote)
+    val (quoteOpen, quoteClose) =
+        if (inQuote) {
+            "" to ""
+        } else {
+            htmlQuoteTagsOf(quote)
+        }
     val innerBudget = budget - quoteOpen.length - quoteClose.length
     if (innerBudget <= 0) return ""
 
@@ -338,7 +367,7 @@ private fun shrinkHtmlQuote(
             if (tail.isNotEmpty()) parts.append(separator).append(tail)
             continue
         }
-        val rendered = renderHtmlBlock(node, depth + 1, options)
+        val rendered = renderHtmlBlock(node, depth + 1, options, inQuote = true)
         // A blank-rendering child is no-content and skips — exactly as visit(blockQuote)
         // and chunkHtmlQuote skip it. The blank line between quote paragraphs belongs to
         // the "\n\n" join between the surviving pieces, never to a child
@@ -346,7 +375,10 @@ private fun shrinkHtmlQuote(
         if (rendered.length <= remaining) {
             parts.append(separator).append(rendered)
         } else {
-            val shrunk = shrinkHtml(node, remaining, depth + 1, retriable = false, options)
+            // The oversized child shrinks inside this quote: the flag rides along, so its
+            // own list items re-render with the quote's context (the pre-fix default
+            // shipped the nested <blockquote> the wrapper bars)
+            val shrunk = shrinkHtml(node, remaining, depth + 1, retriable = false, options, inQuote = true)
             // A nested level too small to shrink at all degrades to escaped plain text —
             // the same trade plainHtmlListItem makes for a nested list item; returning
             // empty here dropped the whole quote, and with it content that still fit

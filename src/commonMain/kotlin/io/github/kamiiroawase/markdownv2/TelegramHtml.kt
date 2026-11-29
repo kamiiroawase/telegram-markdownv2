@@ -20,7 +20,8 @@ import org.commonmark.parser.Parser
  * escaping is uniform everywhere in HTML (`&`, `<`, `>` in text, `"` additionally in
  * attribute values — no code-entity variant), a block quote is a wrapper tag rather
  * than a line-prefix grammar (so quotes inside list items keep their formatting where
- * the MarkdownV2 render must degrade them), headings keep their hashes unescaped, and
+ * the MarkdownV2 render must degrade them — except inside another quote, where Bot API
+ * rules bar blockquote nesting and the inner wrapper flattens into the outer one), headings keep their hashes unescaped, and
  * the ordered-list marker needs no escaped dot.
  *
  * Thread safety: every member is safe to call concurrently from multiple threads — the

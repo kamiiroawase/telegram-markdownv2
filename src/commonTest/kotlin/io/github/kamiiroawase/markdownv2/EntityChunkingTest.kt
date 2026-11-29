@@ -365,10 +365,20 @@ class EntityChunkingTest {
         // node walk too and spun forever on the same child: a 120-level quote chain
         // whose innermost paragraph renders blank under the seam's own depth handling
         // hung the whole call (the render is deterministic — the retry never differs).
-        // The child now skips and the walk advances; every level renders to nothing
-        // here, and an empty range is no quote, so the empty list is the correct
-        // result — the full render of the same content is empty alike
-        assertEquals(emptyList(), TelegramEntities.renderChunked(">".repeat(120) + " <b></b>", 6))
+        // The child now skips and the walk advances. The depth cap flattens the chain
+        // past MAX_RENDER_DEPTH to its plain text — the shape the full render's own
+        // cap fallback shows — so the pieces join to the render's text under the same
+        // 100-level blockquote nesting, where the old unbounded recursion (running the
+        // real visitors below the cap, where the empty bold pair drops) shipped an
+        // empty list the render disagreed with
+        val content = ">".repeat(120) + " <b></b>"
+        val chunks = TelegramEntities.renderChunked(content, 6)
+        assertTrue(chunks.isNotEmpty(), "the chain chunked to nothing")
+        for (piece in chunks) {
+            assertTrue(piece.text.length <= 6, "over-limit piece: $piece")
+            assertEntitiesValid(piece, "deepQuoteBlankInnermost")
+        }
+        assertEquals(TelegramEntities.render(content).text, chunks.joinToString("") { it.text })
         // The <br> spelling flattens "<br>" as plain text at the tiny limit — every
         // piece within it and valid, and the call returns
         for (piece in TelegramEntities.renderChunked(">".repeat(120) + " <br>", 2)) {

@@ -1860,12 +1860,13 @@ class RenderTest {
     @Test
     fun customEmojiCompoundFallbacksStayCustomEmoji() {
         // One emoji cluster in every compound shape: skin tone, ZWJ family, flag pair,
-        // subdivision-flag tag sequence, keycap (the '#' base arrives escaped in the
-        // rendered label; the digits never escape)
-        val fallbacks = listOf("😀", "👋🏽", "👨‍👩‍👧", "🇺🇸", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "#️⃣")
+        // subdivision-flag tag sequence, keycap (the '#' and '*' bases arrive escaped in
+        // the rendered label; the digits never escape). The entities and HTML twins pin
+        // the same list on their bare-base regions
+        val fallbacks = listOf("😀", "👋🏽", "👨‍👩‍👧", "🇺🇸", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "1️⃣", "#️⃣", "*️⃣")
         for (fallback in fallbacks) {
-            // escape(): a '#' keycap base renders escaped in the label ("\#️⃣"); every
-            // other fallback char is not MarkdownV2-special
+            // escape(): the '#' and '*' keycap bases render escaped in the label
+            // ("\#️⃣"); every other fallback char is not MarkdownV2-special
             val expected = "![" + MarkdownV2.escape(fallback) + "](tg://emoji?id=5368324170671202286)"
             assertEquals(expected, MarkdownV2.render("![$fallback](tg://emoji?id=5368324170671202286)"), "fallback: $fallback")
             assertEquals(
@@ -2166,5 +2167,87 @@ class RenderTest {
         // Entities never had the defect (its blank-label degradation drops inner
         // ranges) — the pin keeps the three formats agreeing on the visible text
         assertEquals(EntityText("u", emptyList()), TelegramEntities.render("""<a href="u"><b>` `"""))
+    }
+
+    // ---------- the twelfth audit round: code-context depth bookkeeping, sentinel degradation ----------
+
+    @Test
+    fun emptyCodeEntityCompletionRestoresTextEscaping() {
+        // A whitespace-only unclosed <code> completing at output time rewinds as the empty
+        // entity it is — pre-fix it completed as a closer while keeping the code-escaping
+        // context alive, so the anchor's bare-URL degradation escaped the URL by CODE rules
+        // and shipped '.' and '=' unescaped ("https://e.com"), the reserved-character 400.
+        // The depth unit returns with the rewind and the URL escapes by text rules
+        val output = MarkdownV2.render("""<a href="https://e.com"><code> <b>""")
+        assertEquals("https://e\\.com", output)
+        assertTelegramParseable(output, "emptyCodeCompletion")
+
+        // The tg-emoji spelling of the same shape, and the chunking seam that renders
+        // block by block (the full render can mask the leak the seam exposes)
+        assertEquals("x tg://emoji?id\\=5", MarkdownV2.render("x <tg-emoji emoji-id=\"5\"> <code>  "))
+        assertEquals(
+            MarkdownV2.render("""<a href="https://e.com"><code> <b>"""),
+            MarkdownV2.renderChunked("""<a href="https://e.com"><code> <b>""", 200).joinToString(""),
+        )
+    }
+
+    @Test
+    fun mergedCodeEntityCompletionRestoresTextEscaping() {
+        // The MERGED twin of emptyCodeEntityCompletionRestoresTextEscaping: a code-family tag
+        // nested inside an open code entity (kbd inside code) owns a depth unit its open took
+        // — its output-time completion arm skipped the release, the leaked counter kept a code
+        // context alive over the anchor's bare-URL degradation, and the URL escaped by CODE
+        // rules, shipping '.' and '_' unescaped (the reserved-character 400)
+        val output = MarkdownV2.render("""<a href="https://a.b/c_x"><code><kbd>""")
+        assertEquals("https://a\\.b/c\\_x", output)
+        assertTelegramParseable(output, "mergedCodeCompletion")
+    }
+
+    @Test
+    fun degradedLinkBehindHreflessSentinelKeepsItsDestination() {
+        // A link degraded behind an unclosed href-less <a> is NOT actually nested inside any
+        // link entity — the sentinel emits nothing and never forms a link. An empty label
+        // behind one used to lose its URL entirely ("x  y "); the destination ships as
+        // escaped text, the trade the blank-label degradation makes. Behind a real link or
+        // inside code the label-only drop stands (pinned by urlTextEscapesForTheCodeContext)
+        assertEquals("x  y /x", MarkdownV2.render("x <a> y [](/x)"))
+        assertEquals("x  y /x", MarkdownV2.render("x <a> y ![](/x)"))
+        assertTelegramParseable(MarkdownV2.render("x <a> y [](/x)"), "sentinelLinkDestination")
+
+        // The degrade rewinds the link's own blank label only — content around it (the
+        // input's own bold space here) is faithful output the degrade does not touch: the
+        // destination ships in the label's place, the bold space stays, the exact region
+        // discipline the entities twin's rewindTo draws
+        assertEquals("* *u", MarkdownV2.render("""<a><b> </b>[ ](u)</a>"""))
+        assertEquals("* *u", MarkdownV2.render("""<a><b> </b>![ ](u)</a>"""))
+
+        // An in-link tg-emoji in the sentinel's label counts as an open emoji for the
+        // sentinel test, so the destination drops with the label; its closer emits
+        // nothing and the href-less sentinel beneath is zero-output too, so the </a>
+        // literalizes (escaped, the top-level trim taking the blank label's space — the
+        // entities twin keeps that space, its text ships verbatim): the same degrade
+        // decision all three twins make, each in its format's own whitespace discipline
+        assertEquals("</a\\>", MarkdownV2.render("""<a><tg-emoji emoji-id="5">[ ](u)</a>"""))
+
+        // A tag opened INSIDE the degraded label completes before the rewind: its
+        // balanced markers resolve away with the blank label, and the sentinel's own
+        // closer then matches silently. Rewinding a still-open opener instead would
+        // strand its closer outside the rewound range ("u</a\>*" — a bold entity around
+        // a literalized tag the input never asked for)
+        assertEquals("u", MarkdownV2.render("""<a>[<b> ](u)</a>"""))
+        assertEquals("u", MarkdownV2.render("""<a>![<b> ](u)</a>"""))
+        assertTelegramParseable(MarkdownV2.render("""<a>[<b> ](u)</a>"""), "sentinelInnerTagCompletion")
+    }
+
+    @Test
+    fun toPlainTextKeepsTheTruncationEllipsisAfterAFence() {
+        // Truncation appends the ellipsis right after the closing fence; the deformat's
+        // fence-close scan used to swallow the rest of that line, dropping the ellipsis
+        // from the plain text ("abc" where Telegram displays "abc…")
+        val truncated = MarkdownV2.render("```\nabc\ndef\n```", 12)
+        assertEquals("```\nabc\n```…", truncated)
+        assertEquals("abc…", MarkdownV2.toPlainText(truncated))
+        val table = MarkdownV2.render("| a | b |\n| --- | --- |\n| 1 | 2 |", 22)
+        assertEquals("| a   | b   |…", MarkdownV2.toPlainText(table))
     }
 }

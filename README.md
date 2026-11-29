@@ -62,13 +62,13 @@ val pages = MarkdownV2.renderChunked(
 ### HTML 端的差异
 
 - 转义处处一致：文本中 `&` `<` `>`，属性值中另加 `"`——没有 MarkdownV2 那套按上下文收窄的规则
-- 引用是 `<blockquote>` 包装标签而非行首 `>` 前缀，因此**列表项内的引用保留引用格式**（MarkdownV2 端只能降级）；全空的引用不输出（MarkdownV2 端保留一个裸 `>` 标记）
+- 引用是 `<blockquote>` 包装标签而非行首 `>` 前缀，因此**列表项内的引用保留引用格式**（MarkdownV2 端只能降级；引用内部经列表结构再套的引用除外——Bot API 格式化规则禁止 blockquote 嵌套，此时降级为段落并入外层引用）；全空的引用不输出（MarkdownV2 端保留一个裸 `>` 标记）
 - 行内输入 HTML 中的 `<tg-spoiler>` 与带数字 `emoji-id` 的 `<tg-emoji>` 原样透传，图片写法 `![后备](tg://emoji?id=…)`（Bot API 自身的自定义 emoji 语法）映射为 `<tg-emoji>`；代码围栏带语言时映射为 `<pre><code class="language-x">`（Telegram 据此做语法高亮，语言名限 ASCII——超出该属性语法的语言降级为无语言 `<pre>`）
 - 分片的下限是 5 字符（一个转义单元 `&amp;` 的长度，对应 `TelegramHtml.MIN_CHUNK_LENGTH`）；低于它返回完整渲染单片
 
 ### entities 端的差异
 
-- 文本就是 Telegram 显示的原文，没有任何转义规则——"400 can't parse entities" 这一类失败不存在，纯文本兜底不再需要
+- 文本就是 Telegram 显示的原文，没有任何转义规则——"400 can't parse entities" 这一类失败不存在，纯文本兜底不再需要。链接 URL 按 Bot API 自己的规则预校验（tdlib `check_link` 的镜像）：服务端会以 400 拒收的 URL——`tel:`、`javascript:`、`ftp://`、相对路径、锚点、无点 host——丢弃链接实体、保留链接文字（空标签降级为裸 URL）
 - 格式走区间而非标记：引用是 blockquote 区间（列表项内照样保留），`<tg-spoiler>`/`<tg-emoji>` 映射为原生 spoiler/custom_emoji 实体，带语言的代码块映射为带 `language` 的 pre 实体
 - 偏移按 Bot API 规则使用 UTF-16 码元——Kotlin 字符串本身就是，`EntityText` 可直接进 `sendMessage(text, entities)`；`entitiesJson()` 输出请求体格式的 JSON 数组（手写序列化，不引依赖）
 - 截断时区间钳制到幸存文本（跨界区间缩短、界外区间丢弃）；分片时结构化格式逐段重建（拆开的引用每段带自己的 blockquote 区间），跨缝的内联区间只留在持有其起点的段里——与两个字符串格式的接缝闭合纪律一致
@@ -146,7 +146,10 @@ editMessageText(first.messageId, pages[++page].text)
 ## 已知限制
 
 - 解析后端与 commonmark-java 的行为差异：HTML 块识别较弱（`<!-- -->`、`<!DOCTYPE>` 按段落内联处理）；强调内部的闭合 HTML 标签（如 `*a<b>x</b>*` 中的 `</b>`）不被识别为行内 HTML
-- 超过 100 层的引用 / 列表 / 行内强调平铺为纯文本（防病态输入栈溢出）；平铺的连续块之间没有分隔符，深层内容可能黏连成词
+- 超过 100 层的引用 / 列表 / 行内强调平铺为纯文本（防病态输入栈溢出）；平铺的连续块之间没有分隔符，深层内容可能黏连成词。分片与截断执行同一上限——超限的引用链平铺为引用纯文本，不再逐层递归
+- 单条消息的格式化区间上限 100 个（服务端限制，超出部分发送时被静默丢弃）；分片只按字符数切分，不按区间数
+- MarkdownV2 分片：放不下而按行拆分的引用分片，若行内格式（强调/链接/代码）跨软换行，则整片降级为引用转义纯文本——按行拆开会把实体劈成两半、两段都被 Telegram 拒收；格式丢失、字符不丢
+- entities 分片接缝两侧独立渲染未闭合的行内 HTML 标签：同一标签的降级决策在片与全量渲染之间可能不同（字面闭合标签在某片中可见而全量渲染中并入区间；空标签链接在片中降级为裸 URL 而全量渲染中区间延续到文末）。每个片段各自合法、各片段的显示即 Telegram 实际呈现——与字符串格式"跨接缝的 HTML 对降级为字面闭合标签"是同一取舍族
 - 病态深嵌套的主要耗时在上游解析器：数千层嵌套列表（约 4MB 输入）端到端秒级，九成在 commonmark-kotlin 解析；接受不可信输入的服务应自行限制输入规模
 - 超长内容先完整渲染再收缩（两遍策略）；截断收缩按重试收敛，最坏 O(n²)——4096 默认上限下无感
 - MarkdownV2 不是普通 Markdown：`__` 是下划线不是粗体，不要把渲染结果再当普通 Markdown 二次加工
@@ -169,7 +172,7 @@ cd telegram-markdownv2
 
 API 参考（Dokka）随 main 分支推送自动部署到 [GitHub Pages](https://kamiiroawase.github.io/telegram-markdownv2/)。
 
-788 个测试——787 个行为级（输入/输出断言）外加 1 个种子化随机文档的性质测试（150 个种子，生成器覆盖强调/代码/链接/引用/列表/任务列表/表格/脚注/autolink/原始 HTML/emoji 的随机组合，对三格式断言全部不变量），全部平台运行；其中 HTML 端的每条输出过一道 tdlib HTML 解析器的规则移植（`assertTelegramHtmlParseable`），MarkdownV2 端同理（`assertTelegramParseable`），entities 端过结构校验（区间在界内、按包含嵌套、按 close order 排列、不劈开代理对）。质量门禁全挂在 `build` 上：Spotless 格式、`explicitApi()` 显式 API、binary-compatibility-validator 公开 API 快照（有意变更时跑 `./gradlew apiDump`）。
+812 个测试——811 个行为级（输入/输出断言）外加 1 个种子化随机文档的性质测试（150 个种子，生成器覆盖强调/代码/链接/引用/列表/任务列表/表格/脚注/autolink/原始 HTML/emoji 的随机组合，对三格式断言全部不变量），全部平台运行；其中 HTML 端的每条输出过一道 tdlib HTML 解析器的规则移植（`assertTelegramHtmlParseable`），MarkdownV2 端同理（`assertTelegramParseable`），entities 端过结构校验（区间在界内、按包含嵌套、按 close order 排列、不劈开代理对）。质量门禁全挂在 `build` 上：Spotless 格式、`explicitApi()` 显式 API、binary-compatibility-validator 公开 API 快照（有意变更时跑 `./gradlew apiDump`）。
 
 ## 许可
 

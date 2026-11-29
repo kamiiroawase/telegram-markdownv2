@@ -27,6 +27,12 @@ import org.commonmark.parser.Parser
  * in and Kotlin strings are made of, so an [EntityText] from this object drops into
  * `sendMessage(text = it.text, entities = ...)` with no conversion.
  *
+ * One server-side cap this object defends against on the link front only: Telegram rejects
+ * explicit text_link entities whose URL its own validator refuses (see [validTelegramLinkUrl]),
+ * so link URLs validate here and degrade to label text; everything else ships as-is, including
+ * the server's silent repairs (more than 100 formatting ranges per message are dropped by the
+ * server, and a blockquote inside a blockquote loses its inner range there).
+ *
  * Thread safety: every member is safe to call concurrently from multiple threads — the
  * object holds no mutable state and every render builds its own visitor state, the same
  * guarantee [MarkdownV2] documents for itself.
@@ -46,7 +52,11 @@ public object TelegramEntities {
      * block-level `<blockquote>`/`<blockquote expandable>` HTML block (open tag on its
      * own line), which maps to a real blockquote/expandable_blockquote range — a link
      * with an empty label degrades to the bare URL, and an entity whose content
-     * renders to nothing drops.
+     * renders to nothing drops. Link URLs validate against the Bot API's own rules
+     * (see [validTelegramLinkUrl]): a URL the server would answer 400 to — `tel:`,
+     * `javascript:`, `ftp://`, relative paths, anchors, dot-less hosts — drops the
+     * link entity while the label text ships (a blank label takes the bare-URL
+     * degrade), the one construct class the entities protocol cannot ship verbatim.
      * Rendering knobs live in [options].
      */
     public fun render(
@@ -80,7 +90,7 @@ public object TelegramEntities {
     ): EntityText {
         val converted = convertEntity(document, options)
         if (maxLength <= 0 || converted.text.length <= maxLength) {
-            return converted
+            return converted.withEntitiesNormalized()
         }
 
         // The budget reserves one character for the trailing ellipsis appended below;
@@ -99,7 +109,14 @@ public object TelegramEntities {
         val trimmed = truncated.text.trimEnd()
         return EntityText(
             trimmed + "…",
-            truncated.entities.clampedTo(trimmed.length),
+            // The same normalization the non-truncated and chunked outputs take (the
+            // same-type drop is defensive — the assemblies keep same-type ranges disjoint
+            // — see withoutSameTypeNesting); clamping runs first, the repair and the
+            // close order read the clamped ranges
+            truncated.entities
+                .clampedTo(trimmed.length)
+                .withoutSameTypeNesting()
+                .inCloseOrder(),
         )
     }
 
@@ -155,11 +172,13 @@ public object TelegramEntities {
         // Plain text's only atomic unit is a surrogate pair — the same floor the
         // MarkdownV2 chunker works with
         if (maxLength < MIN_CHUNK_LENGTH) return listOf(render(document, 0, options))
-        return if (document is Document) {
-            chunkEntityBlocks(document.firstChild, maxLength, 0, options)
-        } else {
-            chunkEntityBlock(document, maxLength, 0, options)
-        }
+        val chunks =
+            if (document is Document) {
+                chunkEntityBlocks(document.firstChild, maxLength, 0, options)
+            } else {
+                chunkEntityBlock(document, maxLength, 0, options)
+            }
+        return chunks.map { it.withEntitiesNormalized() }
     }
 
     /**
@@ -203,7 +222,7 @@ public object TelegramEntities {
                 }
             },
             decoration = decoration,
-        )
+        ).map { it.withEntitiesNormalized() }
 
     /**
      * The smallest [maxLength] the entities chunker accepts before falling back to the

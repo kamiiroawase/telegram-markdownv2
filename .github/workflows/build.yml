@@ -24,8 +24,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Full clone: git describe needs the commit history to reach tags; a shallow
-          # clone misses the nearest tag
+          # Full clone: the version derives from the exact v* tag sitting at HEAD (git
+          # describe --tags --exact-match); a shallow clone misses the tag
           fetch-depth: 0
 
       # Both READMEs quote the exact test count; a PR that adds or removes tests without

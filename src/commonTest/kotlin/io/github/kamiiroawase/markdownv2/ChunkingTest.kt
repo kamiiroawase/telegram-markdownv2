@@ -947,4 +947,60 @@ class ChunkingTest {
         html.forEach { assertTelegramHtmlParseable(it, "quoteTailPack html") }
         entities.forEach { assertEntitiesValid(it, "quoteTailPack entities") }
     }
+
+    // ---------- the twelfth audit round: cross-line entities at the quote seam, recursion bound ----------
+
+    @Test
+    fun quotedCrossLineEntitiesNeverSplitIntoUnbalancedChunks() {
+        // An oversized quoted piece whose inline formatting crosses a soft break — an
+        // emphasis or a link spanning its two lines — used to decompose per line, shipping
+        // both halves as unterminated entities Telegram rejects ("Can't find end of the
+        // entity"). The seam now flattens such a piece to quoted escaped text: every
+        // character stays, the formatting drops, and every piece parses
+        for (content in listOf("> *aaa\n> bbb*", "> [aaa\n> bbb](https://e.com)")) {
+            val full = MarkdownV2.toPlainText(MarkdownV2.render(content))
+            for (limit in 2..40) {
+                val pieces = MarkdownV2.renderChunked(content, limit)
+                pieces.forEachIndexed { index, piece ->
+                    assertTrue(piece.length <= limit, "over-limit piece #$index at $limit: $piece")
+                    assertTelegramParseable(piece, "crossLineQuote #$index at $limit")
+                }
+                // the newline the seam splits at becomes a piece boundary — pieces are
+                // separate messages, so the join compares whitespace-stripped (the
+                // documented pure-whitespace exception family)
+                assertEquals(
+                    full.filterNot { it.isWhitespace() },
+                    pieces.joinToString("") { MarkdownV2.toPlainText(it) }.filterNot { it.isWhitespace() },
+                    "text drift at $limit",
+                )
+            }
+        }
+        // Clean pieces still split per line (formatting kept): a plain quoted paragraph
+        // crosses no entity and keeps its per-line shape
+        val plain = MarkdownV2.renderChunked("> aaa bbbb\n> cccc dddd", 16)
+        plain.forEach { assertTelegramParseable(it, "cleanQuoteSplit") }
+        assertTrue(plain.size > 1, "the clean quote should still split")
+    }
+
+    @Test
+    fun deepNestedQuoteChunkingDoesNotOverflow() {
+        // The quote seam recursed chunkQuote → appendStructuredQuoteChild → chunkBlockInto
+        // once per nesting level with no bound: a 1500-level quote chain (a few kilobytes
+        // of input) overflowed the stack on the JVM and crashed the Kotlin/Wasm process.
+        // The depth cap flattens the chain past MAX_RENDER_DEPTH, the same bound the
+        // renderer's renderQuoteChild applies
+        val content = ">".repeat(1500) + " " + "x".repeat(5000)
+        val pieces = MarkdownV2.renderChunked(content)
+        assertTrue(pieces.isNotEmpty())
+        pieces.forEachIndexed { index, piece ->
+            assertTrue(piece.length <= MarkdownV2.MAX_MESSAGE_LENGTH, "over-limit piece #$index")
+            assertTelegramParseable(piece, "deepQuoteChunk #$index")
+        }
+        // The entities twin, render and truncate alike
+        val entityPieces = TelegramEntities.renderChunked(content)
+        entityPieces.forEach { assertEntitiesValid(it, "deepQuoteChunk entities") }
+        val truncated = TelegramEntities.render(content, MarkdownV2.MAX_MESSAGE_LENGTH)
+        assertTrue(truncated.text.length <= MarkdownV2.MAX_MESSAGE_LENGTH)
+        assertEntitiesValid(truncated, "deepQuoteChunk truncation")
+    }
 }

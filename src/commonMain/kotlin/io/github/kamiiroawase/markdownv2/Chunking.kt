@@ -422,7 +422,11 @@ private fun chunkQuote(
  * through both shapes (isFenceMarkerLine). Nested-quote children keep piece granularity
  * only: their lines already carry the inner level's markers, and a deeper level's fence
  * markers hide behind them, so pairing markers from text alone cannot be exact — an
- * overflowing nested piece flattens instead (the tier the old path always took).
+ * overflowing nested piece flattens instead (the tier the old path always took). A
+ * non-nested piece whose inline formatting crosses one of its line breaks
+ * (splitsCleanlyPerLine refuses) flattens whole instead — per-line halves would ship
+ * entities Telegram rejects — and a child arriving at the render depth cap flattens
+ * outright, the recursion bound the quote chain needs.
  *
  * [lead] (the expandable quote's "**", pending while the quote's first line is still
  * unplaced) rides the first placed piece: the inner limit reserves its width while it
@@ -450,6 +454,17 @@ private fun appendStructuredQuoteChild(
         // content as quoted text — keeping every line the old whole-child flatten kept
         val lines = rendered.lines()
         return packPrefixedFence(lines.first(), lines.subList(1, lines.size - 1), maxLength, acc, lead)
+    }
+    if (depth + 1 >= MAX_RENDER_DEPTH) {
+        // The quote's children nest: an oversized child quote chunks on its own through
+        // chunkBlockInto → chunkQuote, one recursion per nesting level with no other bound —
+        // a pathological quote chain (thousands deep, a few kilobytes of input) overflowed the
+        // stack. At the render depth cap the subtree flattens to quoted text instead, matching
+        // renderQuoteChild's cap fallback. Declining hands the child to the caller's flatten
+        // fallback, which makes exactly that trade — the same outcome with one render of the
+        // subtree rather than a second one inside this branch (the fence branch above stays
+        // ahead of the cap: its packer never recurses, and keeps the fence structure)
+        return false
     }
     val temp = ChunkAccumulator()
     chunkBlockInto(node, rendered, innerLimit, depth + 1, options, temp)
@@ -482,46 +497,61 @@ private fun appendStructuredQuoteChild(
             produced = true
             continue
         }
-        var index = 0
-        val lines = piece.lines()
-        while (index < lines.size) {
-            val line = lines[index]
-            if (isFenceMarkerLine(line)) {
-                // Markers pair sequentially: a fence's opener matches the next marker
-                // line as its closer. The renderers always emit both and fences never
-                // nest. A fence inside a list item opens behind the item's marker and
-                // closes behind the continuation indent — real fence lines a bare
-                // "```"-line-start test used to miss, stranding openers and closers on
-                // different chunks — so the classification strips that structure first.
-                // Mimics stay impossible the other way around: both code escapers
-                // escape content backticks, the language run's filter admits no '>',
-                // and text-side backticks escape alike — the pairing is exact
-                var end = index + 1
-                while (end < lines.size && !isFenceMarkerLine(lines[end])) end++
-                if (end < lines.size) {
-                    val placed =
-                        packPrefixedFence(line, lines.subList(index + 1, end), maxLength, acc, pendingLead)
-                    produced = placed || produced
-                    if (placed) pendingLead = ""
-                    index = end + 1
+        if (splitsCleanlyPerLine(piece)) {
+            var index = 0
+            val lines = piece.lines()
+            while (index < lines.size) {
+                val line = lines[index]
+                if (isFenceMarkerLine(line)) {
+                    // Markers pair sequentially: a fence's opener matches the next marker
+                    // line as its closer. The renderers always emit both and fences never
+                    // nest. A fence inside a list item opens behind the item's marker and
+                    // closes behind the continuation indent — real fence lines a bare
+                    // "```"-line-start test used to miss, stranding openers and closers on
+                    // different chunks — so the classification strips that structure first.
+                    // Mimics stay impossible the other way around: both code escapers
+                    // escape content backticks, the language run's filter admits no '>',
+                    // and text-side backticks escape alike — the pairing is exact
+                    var end = index + 1
+                    while (end < lines.size && !isFenceMarkerLine(lines[end])) end++
+                    if (end < lines.size) {
+                        val placed =
+                            packPrefixedFence(line, lines.subList(index + 1, end), maxLength, acc, pendingLead)
+                        produced = placed || produced
+                        if (placed) pendingLead = ""
+                        index = end + 1
+                        continue
+                    }
+                    // An unpaired marker cannot come from the renderers; it must not ride
+                    // into a chunk raw — a bare "```" line opens a fence no chunk closes,
+                    // exactly the Telegram parse failure this regrouping exists to prevent —
+                    // so it flattens as quoted text, the same trade packPrefixedFence's
+                    // tiny-budget fallback makes (the marker line carries no escape
+                    // sequences; the unescape keeps the round-trip honest regardless)
+                    chunkQuotedText(unescapeMarkdownV2(line), maxLength, acc, pendingLead)
+                    pendingLead = ""
+                    produced = true
+                    index++
                     continue
                 }
-                // An unpaired marker cannot come from the renderers; it must not ride
-                // into a chunk raw — a bare "```" line opens a fence no chunk closes,
-                // exactly the Telegram parse failure this regrouping exists to prevent —
-                // so it flattens as quoted text, the same trade packPrefixedFence's
-                // tiny-budget fallback makes (the marker line carries no escape
-                // sequences; the unescape keeps the round-trip honest regardless)
-                chunkQuotedText(unescapeMarkdownV2(line), maxLength, acc, pendingLead)
+                appendQuoteChunk(pendingLead + prefixQuoteLevel(nested = false, block = line), maxLength, acc)
                 pendingLead = ""
                 produced = true
                 index++
-                continue
             }
-            appendQuoteChunk(pendingLead + prefixQuoteLevel(nested = false, block = line), maxLength, acc)
-            pendingLead = ""
-            produced = true
-            index++
+        } else {
+            // The piece's inline formatting crosses one of its line breaks — an emphasis,
+            // link or code span straddling a soft break, or a fence the split would strand:
+            // splitting per line would ship both halves as entities Telegram rejects ("Can't
+            // find end of the entity"), so the piece flattens to quoted escaped text —
+            // formatting drops, every character stays (the same trade the nested branch and
+            // packPrefixedFence's tiny-budget fallback make)
+            val text = deformat(piece)
+            if (text.isNotBlank()) {
+                chunkQuotedText(text, maxLength, acc, pendingLead)
+                pendingLead = ""
+                produced = true
+            }
         }
     }
     return produced
@@ -612,7 +642,8 @@ private fun packPrefixedFence(
 // no line outside a fence — flattened escaped text, paragraph content, another item's
 // marker-bearing text line — can carry an unescaped one behind that structure: the
 // classification is exact
-private fun isFenceMarkerLine(line: String): Boolean {
+// (internal: the deformat-side splitsCleanlyPerLine reuses the pairing for its own fence scan)
+internal fun isFenceMarkerLine(line: String): Boolean {
     var index = 0
     while (index < line.length && line[index] == ' ') index++
     if (line.startsWith("• ", index)) {

@@ -346,7 +346,17 @@ private fun chunkEntityQuote(
                     acc.appendRendered("", rendered)
                 } else {
                     val temp = EntityChunkAccumulator()
-                    chunkEntityBlockInto(node, rendered, maxLength, depth + 1, options, temp)
+                    if (depth + 1 >= MAX_RENDER_DEPTH) {
+                        // The quote's children nest: an oversized child quote chunks on its own
+                        // through chunkEntityBlockInto → chunkEntityQuote, one recursion per
+                        // nesting level with no other bound — a pathological quote chain
+                        // overflowed the stack. At the render depth cap the subtree flattens to
+                        // plain text, matching renderQuoteChild's cap fallback
+                        val text = flattenTextOfEntity(node, depth + 1, options)
+                        if (text.isNotBlank()) appendPlainChunks(text, maxLength, temp)
+                    } else {
+                        chunkEntityBlockInto(node, rendered, maxLength, depth + 1, options, temp)
+                    }
                     val inner = temp.finish()
                     // A child the inner seam cannot place at all yields no pieces and
                     // simply skips — but the walk must still advance: a `continue` here

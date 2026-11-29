@@ -127,6 +127,140 @@ internal fun List<MessageEntity>.clampedTo(limit: Int): List<MessageEntity> =
     }
 
 /**
+ * Reorders the ranges into the documented close order — nested ranges before the ranges
+ * containing them — keeping non-overlapping ranges in document order. The truncation and
+ * chunking pipelines assemble ranges from independently rendered pieces, and a container range
+ * completing after the nested one it wraps (an unclosed input-HTML tag shrunk across a seam) can
+ * emit the pair swapped; the Bot API re-sorts by offset either way, this keeps the [EntityText]
+ * contract honest for consumers that validate strictly. Crossing ranges (a shape the pipelines
+ * never ship) have no close order — the forest walk still totals every input deterministically,
+ * but only containment-or-disjoint shapes (everything the pipelines ship) carry the documented
+ * order guarantees.
+ */
+internal fun List<MessageEntity>.inCloseOrder(): List<MessageEntity> {
+    if (size < 2) return this
+    // The containment forest over document-ordered ranges; the round-based predecessor
+    // emitted one containment layer per round, which kept the nested-before-container
+    // guarantee but reordered two non-overlapping ranges around a slow container — a
+    // sibling already "ready" in round 1 shipped before the round-2 container even when
+    // it started later in the document. Post-order DFS over the forest keeps every
+    // non-overlapping pair in document order: roots and siblings walk in (offset,
+    // original index) order, a container's children walk right before it. Same-offset
+    // ranges sort longer-first: at one offset non-crossing ranges can only nest, and a
+    // container must precede its children in the walk for the stack to see them — the
+    // input list itself can carry the pair swapped (that is the shape this function
+    // repairs), so the original index cannot serve as the tiebreak above the equal case
+    val sorted =
+        indices.sortedWith(
+            compareBy(
+                { this[it].offset },
+                { -(this[it].offset + this[it].length) },
+                { it },
+            ),
+        )
+    val count = sorted.size
+    val children = Array(count) { ArrayList<Int>() }
+    // Identical spans travel as one equal group: an italic and a text_link can render the
+    // exact same span, and a range strictly inside that span must precede BOTH — the group
+    // emits its members together (document order within) after everything nested inside,
+    // where hanging the later member off the earlier one as a child would strand the
+    // inner range behind the first member instead
+    val group = Array(count) { ArrayList<Int>() }
+    val groupMember = BooleanArray(count)
+    val child = BooleanArray(count)
+    val stack = IntArray(count)
+    var depth = 0
+    for (position in 0 until count) {
+        val start = this[sorted[position]].offset
+        val end = start + this[sorted[position]].length
+        while (depth > 0) {
+            val top = stack[depth - 1]
+            val topStart = this[sorted[top]].offset
+            val topEnd = topStart + this[sorted[top]].length
+            if (topStart == start && topEnd == end) {
+                group[top] += position
+                groupMember[position] = true
+                break
+            }
+            if (topStart <= start && end <= topEnd && (topStart < start || topEnd > end)) break
+            depth--
+        }
+        if (depth > 0 && !groupMember[position]) {
+            child[position] = true
+            children[stack[depth - 1]] += position
+        }
+        if (!groupMember[position]) {
+            group[position] += position
+            stack[depth++] = position
+        }
+    }
+    val result = ArrayList<MessageEntity>(size)
+    // Iterative post-order DFS: children first (document order), then the container's own
+    // equal group; roots walk in document order
+    val frame = ArrayDeque<Pair<Int, Int>>()
+    for (root in 0 until count) {
+        if (child[root] || groupMember[root]) continue
+        frame.clear()
+        frame.addLast(root to 0)
+        while (frame.isNotEmpty()) {
+            val (position, index) = frame.last()
+            if (index < children[position].size) {
+                frame[frame.size - 1] = position to (index + 1)
+                frame.addLast(children[position][index] to 0)
+            } else {
+                for (member in group[position]) result += this[sorted[member]]
+                frame.removeLast()
+            }
+        }
+    }
+    return result
+}
+
+/** The [EntityText] twin of [inCloseOrder]: the entities list alone is reordered. */
+internal fun EntityText.withEntitiesInCloseOrder(): EntityText = copy(entities = entities.inCloseOrder())
+
+/**
+ * Drops the inner range of a strictly nested same-type formatting pair (the spanning types:
+ * bold, italic, underline, strikethrough, spoiler) — the repair the Bot API itself applies at
+ * send time (fix_entities keeps the outer range). Defensive normalization: today's pipelines
+ * cannot emit the shape — the full render degrades a same-type tag into the outer range instead
+ * (the inherited-type degrade in EntityVisitor), and every truncation/chunking assembly renders
+ * its pieces through fresh visitors whose unclosed tags complete at each piece's own boundary,
+ * so ranges from independent pieces are disjoint siblings, never nested. The drop guards the
+ * [EntityText] contract against future assembly changes: a shape the server would rewrite
+ * silently never reaches a strict consumer. Blockquote pairs keep the documented quote-in-quote
+ * overlap (the server's own blockquote repair is separate and the README pins the overlap's
+ * existence for strict consumers).
+ */
+internal fun List<MessageEntity>.withoutSameTypeNesting(): List<MessageEntity> {
+    if (size < 2) return this
+    val dropped = BooleanArray(size)
+    for (outer in indices) {
+        if (dropped[outer]) continue
+        if (this[outer].type !in SPANNING_FORMAT_TYPES) continue
+        val outerStart = this[outer].offset
+        val outerEnd = outerStart + this[outer].length
+        for (inner in indices) {
+            if (inner == outer || dropped[inner]) continue
+            if (this[inner].type != this[outer].type) continue
+            val innerStart = this[inner].offset
+            val innerEnd = innerStart + this[inner].length
+            val strictlyInside = outerStart <= innerStart && innerEnd <= outerEnd && (outerStart < innerStart || outerEnd > innerEnd)
+            if (strictlyInside) dropped[inner] = true
+        }
+    }
+    if (dropped.none { it }) return this
+    return filterIndexed { index, _ -> !dropped[index] }
+}
+
+/**
+ * The assembly-boundary normalization of [TelegramEntities]' outputs: same-type nested ranges
+ * drop (see [withoutSameTypeNesting]) and the survivors order into the documented close order
+ * (see [inCloseOrder]).
+ */
+internal fun EntityText.withEntitiesNormalized(): EntityText = copy(entities = entities.withoutSameTypeNesting().inCloseOrder())
+
+/**
  * The offset-shifting twin of [applyPrefix]: prefixes the item's first line with the
  * marker and indents continuation lines to the marker width, shifting the item's entity
  * ranges onto the prefixed text. Insertions sit at the head of line 0 (the marker) and

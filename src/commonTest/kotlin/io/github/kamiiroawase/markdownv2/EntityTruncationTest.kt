@@ -224,4 +224,19 @@ class EntityTruncationTest {
             TelegramEntities.render("- ![😀](tg://emoji?id=5368324170671202286) tailtailtail", 8),
         )
     }
+
+    @Test
+    fun truncatedUnclosedEmojiFallbackKeepsCloseOrder() {
+        // An unclosed <tg-emoji> whose fallback holds an unclosed <b>, cut across the
+        // fallback: the shrunk ranges used to assemble with the container range registered
+        // AFTER the nested one it wraps — the close-order violation the EntityText contract
+        // forbids (the Bot API re-sorts by offset either way, but strict consumers validate
+        // the documented order). The pipeline normalizes every output into close order
+        val content = "![alt](https://e.com/i.png)<tg-emoji emoji-id=\"5\"><b>😀\t\\\né\n- - </tg-spoiler> word <s>"
+        for (limit in 1..40) {
+            val truncated = TelegramEntities.render(content, limit)
+            assertTrue(truncated.text.length <= limit, "over-limit text at $limit")
+            assertEntitiesValid(truncated, "closeOrderTruncation at $limit")
+        }
+    }
 }
