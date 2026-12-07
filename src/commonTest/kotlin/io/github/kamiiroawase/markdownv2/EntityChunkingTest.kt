@@ -371,7 +371,10 @@ class EntityChunkingTest {
         // 100-level blockquote nesting, where the old unbounded recursion (running the
         // real visitors below the cap, where the empty bold pair drops) shipped an
         // empty list the render disagreed with
-        val content = ">".repeat(120) + " <b></b>"
+        // The empty pair displays as nothing (the renderers rewind empty entities, and the
+        // plain-view flatten resolves the pair the same way), so the chain's flatten
+        // carries a visible character — a non-empty render to assert against
+        val content = ">".repeat(120) + " <b>x</b>"
         val chunks = TelegramEntities.renderChunked(content, 6)
         assertTrue(chunks.isNotEmpty(), "the chain chunked to nothing")
         for (piece in chunks) {
@@ -379,8 +382,9 @@ class EntityChunkingTest {
             assertEntitiesValid(piece, "deepQuoteBlankInnermost")
         }
         assertEquals(TelegramEntities.render(content).text, chunks.joinToString("") { it.text })
-        // The <br> spelling flattens "<br>" as plain text at the tiny limit — every
-        // piece within it and valid, and the call returns
+        // The <br> spelling breaks the line in the plain view (the flatten resolves the
+        // tag like the renderer's display) — whitespace-only text renders to nothing, so
+        // the call yields the documented empty list without hanging
         for (piece in TelegramEntities.renderChunked(">".repeat(120) + " <br>", 2)) {
             assertTrue(piece.text.length <= 2, "over-limit piece: $piece")
             assertEntitiesValid(piece, "deepQuoteBrSeam")

@@ -45,6 +45,13 @@ internal fun decorateChunks(
     // marker '>' that has left the line start. The separator newline counts toward the
     // piece budget, so the re-chunk loop accounts for it by construction
     separatorNeeded: (head: String, piece: String) -> Boolean = { _, _ -> false },
+    // The footer twin: when the footer must not glue directly onto the piece's last
+    // character — the MarkdownV2 twin passes a predicate for the expandable quote's
+    // "||" mark, which the server reads only at its line's end (a footer glued after
+    // it would sit INSIDE the mark's spoiler and leave it unterminated — the 400
+    // "Can't find end of the Spoiler entity"). The separator newline counts toward
+    // the piece budget like the header's
+    tailSeparatorNeeded: (piece: String) -> Boolean = { _ -> false },
 ): List<String> {
     var reserve = 0
     while (true) {
@@ -62,8 +69,15 @@ internal fun decorateChunks(
                 val head = decoration.header(index, total)
                 val tail = decoration.footer(index, total)
                 val separator = if (separatorNeeded(head, piece)) "\n" else ""
-                widest = maxOf(widest, head.length + separator.length + tail.length)
-                head + separator + piece + tail
+                // The footer twin: an expandable quote's "||" mark is read only at its
+                // line's end — a footer glued after it would sit inside the mark's
+                // spoiler and leave it unterminated (the 400 "Can't find end of the
+                // Spoiler entity"), so a non-empty footer takes a newline lead, staying
+                // on its own line after the quote ends. The separator counts toward the
+                // piece budget like the header's
+                val tailSeparator = if (tail.isNotEmpty() && tailSeparatorNeeded(piece)) "\n" else ""
+                widest = maxOf(widest, head.length + separator.length + tailSeparator.length + tail.length)
+                head + separator + piece + tailSeparator + tail
             }
         if (decorated.all { it.length <= maxLength }) return decorated
         reserve = widest

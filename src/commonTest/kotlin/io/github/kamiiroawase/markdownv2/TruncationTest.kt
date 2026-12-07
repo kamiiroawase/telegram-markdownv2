@@ -244,7 +244,11 @@ class TruncationTest {
         assertTrue(result.length <= maxMessageLength)
         assertTrue(result.endsWith("…"))
         val plain = removeEscapes(result.dropLast(1))
-        assertTrue(plain.startsWith("a<b>"), "html tag should remain as plain text: ${plain.take(20)}")
+        // The plain-text fallback resolves the mapped tag pair the way the renderer
+        // displays it: the <b> opener contributes no visible text (the formatting it
+        // expresses is invisible in plain text, and the unclosed tag completes over the
+        // rest exactly like the render's output-time completion)
+        assertTrue(plain.startsWith("abold"), "html tag should resolve like the display: ${plain.take(20)}")
         assertFalse(plain.contains("hidden"), "html comment should be dropped")
     }
 

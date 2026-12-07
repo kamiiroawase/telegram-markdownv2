@@ -214,20 +214,12 @@ jobs:
             exit 1
           }
 
-      # The real distribution: signed artifacts uploaded to the Central Portal and
-      # released automatically. --no-configuration-cache keeps the publish task out of
-      # any third-party config-cache edge cases; the release must not fail on those
-      - name: Publish to Maven Central
-        env:
-          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralUsername }}
-          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralPassword }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyId }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyPassword }}
-          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKey }}
-        run: ./gradlew publishToMavenCentral --no-configuration-cache
-
       # Fresh measurements ship with every release as the GitHub Release attachment, so
-      # the reference numbers stay comparable against recent CI data
+      # the reference numbers stay comparable against recent CI data. Both this and the
+      # asset collection run BEFORE the Central publish: a benchmark or staging failure
+      # must abort the release while it is still abortable — publishing to Central is
+      # irreversible, and a failure after it would leave a released version without its
+      # GitHub Release (a re-run could not publish the same version again)
       - name: Run JVM rendering benchmark
         run: |
           set -o pipefail
@@ -254,6 +246,18 @@ jobs:
             find "$M2/$module" -type f ! -name 'maven-metadata-local.xml' -exec cp {} "$STAGE/" \;
           done
           echo "Collected $(find "$STAGE" -type f | wc -l) files"
+
+      # The real distribution: signed artifacts uploaded to the Central Portal and
+      # released automatically. --no-configuration-cache keeps the publish task out of
+      # any third-party config-cache edge cases; the release must not fail on those
+      - name: Publish to Maven Central
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralUsername }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.ORG_GRADLE_PROJECT_mavenCentralPassword }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyId }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKeyPassword }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.ORG_GRADLE_PROJECT_signingInMemoryKey }}
+        run: ./gradlew publishToMavenCentral --no-configuration-cache
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

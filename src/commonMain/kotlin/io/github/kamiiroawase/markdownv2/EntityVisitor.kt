@@ -864,6 +864,15 @@ internal class EntityVisitor(
             return
         }
 
+        // <span> is only the tg-spoiler alias: an opening tag must carry
+        // class="tg-spoiler" (tdlib 400s on any other span, so literalizing is the safe
+        // reading), while its closing tag matches by name alone — a closer carries no
+        // attributes, and the matching below pairs it with whichever spoiler spelling
+        // opened
+        if (parts.name == "span" && !parts.closing && extractAttribute(parts.attrs, "class") != "tg-spoiler") {
+            sb.append(tag)
+            return
+        }
         val mapped =
             when (parts.name) {
                 "b", "strong" -> MessageEntityType.BOLD
@@ -871,7 +880,7 @@ internal class EntityVisitor(
                 "u", "ins" -> MessageEntityType.UNDERLINE
                 "s", "del", "strike" -> MessageEntityType.STRIKETHROUGH
                 "code", "kbd", "samp", "tt" -> MessageEntityType.CODE
-                "tg-spoiler" -> MessageEntityType.SPOILER
+                "tg-spoiler", "span" -> MessageEntityType.SPOILER
                 "tg-emoji" -> return renderEmojiTag(tag, parts)
                 else -> null
             }
@@ -953,14 +962,34 @@ internal class EntityVisitor(
         // check, or a legal </tg-emoji> would read as id-less and go literal
         if (parts.closing) {
             if (!parts.selfClosing) {
-                val entry = openRanges.lastOrNull { it.html && it.type == MessageEntityType.CUSTOM_EMOJI }
+                // The nearer-matching rule of the other closers (renderHtmlInlineTag's
+                // probe), widened by one step: an entry opened inside the fallback yields
+                // so the emoji closes tight over it (merged entries match too: a tag
+                // degraded inside an open code range or link closes as silently as it
+                // opened), while a visitor-owned range (html = false — a Markdown
+                // emphasis, link, image or image-spelled emoji the visit pops itself)
+                // blocks. The closer can sit inside that container's subtree, and
+                // completing it from under the visit left the visit's own close removing
+                // nothing — the ArrayDeque-empty crash. The closer goes literal there;
+                // the emoji completes at its own boundary instead (the string twins
+                // probe their container-owned entries the same way)
+                var entry: OpenRange? = null
+                for (index in openRanges.indices.reversed()) {
+                    val candidate = openRanges[index]
+                    if (!candidate.html) break
+                    if (candidate.type == MessageEntityType.CUSTOM_EMOJI) {
+                        entry = candidate
+                        break
+                    }
+                }
                 if (entry != null) {
                     // Whatever opened inside the fallback completes before the emoji
                     // does — the same boundary the image spelling draws (see
                     // visit(image)): left open it would cross the </tg-emoji> boundary
                     // into crossed ranges, or the closer would go literal over a nested
-                    // entry (merged entries match too: a tag degraded inside an open
-                    // code range or link closes as silently as it opened)
+                    // entry. The probe blocked every visitor-owned range, so the
+                    // completion pops only the yielded run and the emoji is innermost
+                    // again
                     completeOpenedAfter(entry.seq)
                     closeRange(openRanges.removeLast())
                     return

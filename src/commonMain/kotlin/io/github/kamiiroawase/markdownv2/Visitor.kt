@@ -746,6 +746,181 @@ internal fun endsWithUnescapedUnderscore(output: CharSequence): Boolean {
     return backslashes % 2 == 0
 }
 
+// Whether [output] ends with an unescaped '||' — at code depth zero that is necessarily
+// spoiler markup: a just-closed spoiler entity's closer, or an expandable quote's
+// expandability mark (the last two characters of the quote's final line, an UNMATCHED
+// spoiler opener tdlib reads as ExpandableBlockQuote). Content pipes escape (\|), and
+// parity settles escaped tails exactly as the backtick twin does. Shared with the
+// glue checks and the truncation's ellipsis placement (an ellipsis glued straight after
+// the mark would sit INSIDE its spoiler — the mark is only read at the line end —
+// leaving it unterminated, the 400 "Can't find end of the Spoiler entity")
+internal fun endsWithUnescapedSpoilerMark(output: CharSequence): Boolean {
+    if (output.length < 2 || output[output.length - 1] != '|' || output[output.length - 2] != '|') return false
+    var backslashes = 0
+    var index = output.length - 3
+    while (index >= 0 && output[index] == '\\') {
+        backslashes++
+        index--
+    }
+    return backslashes % 2 == 0
+}
+
+// The tag names every renderer maps to an entity — the vocabulary the pair scan below
+// tracks. <span> joins them only as the tg-spoiler alias (an opening span without
+// class="tg-spoiler" is literal text, never pushed)
+private val SEAM_PAIRED_TAGS =
+    setOf(
+        "a",
+        "b",
+        "strong",
+        "i",
+        "em",
+        "s",
+        "strike",
+        "del",
+        "u",
+        "ins",
+        "code",
+        "kbd",
+        "samp",
+        "tt",
+        "tg-spoiler",
+        "tg-emoji",
+    )
+
+// One open mapped tag during the pair scan: its name, the opener node and the line
+// group the opener sits in
+private class OpenScanTag(
+    val name: String,
+    val opener: Node,
+    val group: Int,
+)
+
+/**
+ * The tag-pair structure of one paragraph's or heading's inline children — what the
+ * split pipelines need to keep raw HTML tag pairs from tearing when a block renders in
+ * pieces instead of as one visitor's output:
+ *
+ * - [runEnd]: an opener node → its matching closer node, when both sit in the same line
+ *   group. The pair and everything between it render as ONE unit at the inline-node
+ *   seam (chunkInlineGroup and its HTML/entities twins): a unit that fits keeps its
+ *   link/emphasis whole, one that does not flattens with the link target intact
+ *   (`label (url)`, the no-target-loss trade plainText makes) — where the node-by-node
+ *   render tore every pair apart (the opener rewinding to nothing or to a bare URL,
+ *   the closer surfacing as literal "</b>").
+ * - [crossGroupClosers]: closer nodes whose opener sits in an EARLIER line group. Line
+ *   groups render on their own (a group that fits ships as one render, a group that
+ *   does not splits at the node seam), so such a closer would literalize into visible
+ *   junk in its own group's render — the pipelines strip it before rendering anything.
+ * - [crossGroupOpeners]: the twin set — opener nodes whose closer sits in a LATER line
+ *   group. At the inline-node seam the opener's unit runs to its own group's end (the
+ *   visitor's completion closes the entity at the group boundary, the shape the
+ *   group-fit path ships), so an oversized group never renders the opener alone into
+ *   its blank-label degrade with the label stranded plain in the next piece.
+ *
+ * Matching is innermost-only, exactly the renderers' own closing rule: a closer pairs
+ * with the innermost open tag and a crossed closer (`</b>` under an open `<i>`)
+ * literalizes in the full render too, so the scan leaves it alone. An opener with no
+ * closer anywhere, an orphan closer, unknown tags, self-closing forms and <br> all
+ * stay single nodes — each renders the way the full render spells it. The scan is one
+ * linear pass with an explicit stack; a block without inline HTML shares [EMPTY].
+ */
+internal class InlineTagPairs internal constructor(
+    val runEnd: Map<Node, Node>,
+    val crossGroupClosers: Set<Node>,
+    val crossGroupOpeners: Set<Node>,
+)
+
+private val EMPTY_INLINE_TAG_PAIRS = InlineTagPairs(emptyMap(), emptySet(), emptySet())
+
+internal fun inlineTagPairsOf(block: Node): InlineTagPairs {
+    // The scan allocates nothing until the first mapped opener appears — the common
+    // no-inline-HTML block costs one walk and shares the empty instance
+    var open: ArrayDeque<OpenScanTag>? = null
+    var runEnd: MutableMap<Node, Node>? = null
+    var crossGroupClosers: MutableSet<Node>? = null
+    var crossGroupOpeners: MutableSet<Node>? = null
+    var sawPair = false
+    var group = 0
+    var child = block.firstChild
+    while (child != null) {
+        when (child) {
+            is SoftLineBreak, is HardLineBreak -> {
+                group++
+            }
+
+            is HtmlInline -> {
+                val literal = child.literal.trim()
+                if (!literal.startsWith("<!") && !literal.startsWith("<?")) {
+                    val parts = parseHtmlTag(literal)
+                    if (parts != null && parts.name != "br" && !parts.selfClosing) {
+                        // <span> is paired only as the tg-spoiler alias: an opening span
+                        // must carry the class, while its closer matches by name
+                        val paired =
+                            if (parts.name == "span") {
+                                parts.closing || extractAttribute(parts.attrs, "class") == "tg-spoiler"
+                            } else {
+                                parts.name in SEAM_PAIRED_TAGS
+                            }
+                        if (paired) {
+                            if (parts.closing) {
+                                val stack = open
+                                val top = stack?.lastOrNull()
+                                if (stack != null && top != null && top.name == parts.name) {
+                                    stack.removeLast()
+                                    if (top.group == group) {
+                                        (runEnd ?: mutableMapOf<Node, Node>().also { runEnd = it })[top.opener] = child
+                                    } else {
+                                        (crossGroupClosers ?: mutableSetOf<Node>().also { crossGroupClosers = it }) += child
+                                        (crossGroupOpeners ?: mutableSetOf<Node>().also { crossGroupOpeners = it }) += top.opener
+                                    }
+                                    sawPair = true
+                                }
+                            } else {
+                                (open ?: ArrayDeque<OpenScanTag>().also { open = it })
+                                    .addLast(OpenScanTag(parts.name, child, group))
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> {}
+        }
+        child = child.next
+    }
+    if (!sawPair) return EMPTY_INLINE_TAG_PAIRS
+    return InlineTagPairs(runEnd ?: emptyMap(), crossGroupClosers ?: emptySet(), crossGroupOpeners ?: emptySet())
+}
+
+/**
+ * The line groups of one paragraph's or heading's inline children — soft/hard breaks
+ * delimit them; consecutive breaks cannot occur in CommonMark (a blank line closes the
+ * paragraph), so skipped empty groups lose nothing. The groups come stripped of the
+ * cross-group closers [InlineTagPairs] marks: every pipeline that renders a group on
+ * its own (the chunking fit check and the inline seam, the truncation's line-by-line
+ * shrink) reads them through here, so no path re-introduces the literalized closer.
+ */
+internal fun lineGroupsOf(
+    block: Node,
+    pairs: InlineTagPairs,
+): List<List<Node>> {
+    val groups = mutableListOf<List<Node>>()
+    val group = mutableListOf<Node>()
+    var child = block.firstChild
+    while (child != null) {
+        if (child is SoftLineBreak || child is HardLineBreak) {
+            groups += group.toList()
+            group.clear()
+        } else if (!pairs.crossGroupClosers.contains(child)) {
+            group += child
+        }
+        child = child.next
+    }
+    groups += group.toList()
+    return groups
+}
+
 // Entity decoding for URL attribute values: the five XML predefined entities plus decimal
 // and hex character references. The full HTML5 named-entity table (~2k names) is
 // deliberately out of scope for URLs; anything unrecognized stays literal. Scanned
@@ -792,6 +967,14 @@ internal class Visitor(
     // '>' is reserved"). A quote in that position degrades to its children's content (see
     // visit(blockQuote))
     private val inListItem: Boolean = false,
+    // Whether this render sits inside an enclosing quote (a quote child, a quote's chunked
+    // or truncated child): the glued-marker form has a single blockquote entity, so a quote
+    // nested in one keeps its lead (harmless marker noise) but must not emit the expandable
+    // tail "||" — mid-render it would end a line the enclosing quote continues, where tdlib
+    // answers 400 "Can't find end of the Spoiler entity", and at the outer render's end it
+    // would pair with the outer quote's own mark into a '||||' run that re-pairs as
+    // close-plus-regular-end, dropping the outer expandability (see visit(blockQuote))
+    private val nestedInQuote: Boolean = false,
 ) : AbstractVisitor() {
     private val sb = StringBuilder()
 
@@ -1092,9 +1275,15 @@ internal class Visitor(
         }
         // An expandable quote (the <blockquote expandable> spelling the parse rewrite
         // marks) opens its first line with "**" ahead of the marker (see
-        // expandableQuoteMarkerOf); the empty-quote fallback takes the same lead
+        // expandableQuoteMarkerOf) and ends its last line with the expandability mark
+        // "||" (see expandableQuoteTailOf) — the two shapes tdlib reads as
+        // ExpandableBlockQuote; the empty-quote fallback keeps the bare lead (an
+        // all-blank quote is dropped by the server either way). A quote nested inside
+        // another quote emits neither end (see nestedInQuote): the glued-marker form has
+        // a single blockquote entity and the outermost spelling wins
         val lead = expandableQuoteMarkerOf(blockQuote)
-        sb.append(if (pieces.isEmpty()) "$lead>" else lead + pieces.joinToString("\n>\n"))
+        val tail = if (nestedInQuote) "" else expandableQuoteTailOf(blockQuote)
+        sb.append(if (pieces.isEmpty()) "$lead>" else lead + pieces.joinToString("\n>\n") + tail)
         sb.append("\n\n")
     }
 
@@ -1183,10 +1372,11 @@ internal class Visitor(
         // re-pair into siblings that drop the middle segment's formatting
         if (emphasisEntryOpen("_")) {
             val seq = nextSeq++
-            openEntities.addLast(OpenEmphasisMarker("_", html = false, seq = seq, silent = true))
+            val entry = OpenEmphasisMarker("_", html = false, seq = seq, silent = true)
+            openEntities.addLast(entry)
             visitChildren(emphasis)
             completeOpenedAfter(seq)
-            openEntities.removeLast()
+            popOwnSilentEntry(entry)
             exitInline()
             return
         }
@@ -1236,10 +1426,11 @@ internal class Visitor(
         // strongs, the shape this guards)
         if (emphasisEntryOpen("*")) {
             val seq = nextSeq++
-            openEntities.addLast(OpenEmphasisMarker("*", html = false, seq = seq, silent = true))
+            val entry = OpenEmphasisMarker("*", html = false, seq = seq, silent = true)
+            openEntities.addLast(entry)
             visitChildren(strongEmphasis)
             completeOpenedAfter(seq)
-            openEntities.removeLast()
+            popOwnSilentEntry(entry)
             exitInline()
             return
         }
@@ -1282,10 +1473,11 @@ internal class Visitor(
                 // the content renders inside the outer entity
                 if (emphasisEntryOpen("~")) {
                     val seq = nextSeq++
-                    openEntities.addLast(OpenEmphasisMarker("~", html = false, seq = seq, silent = true))
+                    val entry = OpenEmphasisMarker("~", html = false, seq = seq, silent = true)
+                    openEntities.addLast(entry)
                     visitChildren(customNode)
                     completeOpenedAfter(seq)
-                    openEntities.removeLast()
+                    popOwnSilentEntry(entry)
                     exitInline()
                     return
                 }
@@ -1724,6 +1916,14 @@ internal class Visitor(
         if (parts.name == "br") return "\n"
         if (parts.name == "a") return renderAnchor(tag, parts.closing, parts.selfClosing, parts.attrs)
 
+        // <span> is only the tg-spoiler alias: an opening tag must carry
+        // class="tg-spoiler" (tdlib 400s on any other span, so literalizing is the safe
+        // reading), while its closing tag matches by name alone — a closer carries no
+        // attributes, and the marker-matching below pairs it with whichever spoiler
+        // spelling opened
+        if (parts.name == "span" && !parts.closing && extractAttribute(parts.attrs, "class") != "tg-spoiler") {
+            return escapeTextInContext(tag)
+        }
         val marker =
             when (parts.name) {
                 "b", "strong" -> "*"
@@ -1731,7 +1931,7 @@ internal class Visitor(
                 "s", "del", "strike" -> "~"
                 "u", "ins" -> "__"
                 "code", "kbd", "samp", "tt" -> "`"
-                "tg-spoiler" -> "||"
+                "tg-spoiler", "span" -> "||"
                 "tg-emoji" -> return renderEmojiTag(tag, parts)
                 else -> return escapeTextInContext(tag)
             }
@@ -1967,6 +2167,16 @@ internal class Visitor(
     private fun emphasisEntryOpen(marker: String): Boolean =
         openEntities.any { it is OpenEmphasisMarker && it.marker == marker && !it.silent }
 
+    // Pops the visit's own same-type silent entry unless a closer already completed it
+    // from under the visit: the closing-tag zero-output probes skip silent entries as
+    // readily as the html-owned degradations, so a closer inside the content
+    // (`<b>__</b>__` — the bold closing tight over the silent entry) reaches beneath
+    // and its completion takes the entry with it. The silent close is emission-free,
+    // so the visit only skips its own pop when the entry is gone
+    private fun popOwnSilentEntry(entry: OpenEmphasisMarker) {
+        if (openEntities.lastOrNull() === entry) openEntities.removeLast()
+    }
+
     // The matched close of an html-owned anchor: the arms the innermost match and the
     // zero-output probe's beneath-match share (the entry is on top of the stack at
     // every call — callers pop the blockers away first)
@@ -2003,15 +2213,26 @@ internal class Visitor(
         parts: TagParts,
     ): String {
         if (parts.closing) {
-            // The closer matches the innermost emoji entry wherever it sits — a real
-            // entry opened inside the fallback (an unclosed <b>) completes first so its
-            // marker lands inside the emoji's region, the tight close the HTML and
-            // entities twins make of the same shape (their lastOrNull probes and
-            // completeOpenedAfter alike; pre-fix the closer went literal whenever the
-            // emoji was not the innermost entry, surfacing as visible text)
-            val top =
-                openEntities.lastOrNull { it is OpenAnchor && it.emoji } as? OpenAnchor
-                    ?: return escapeTextInContext(tag)
+            // The closer matches the nearest emoji entry the probe reaches, one step
+            // wider than the emphasis closers above: an entry opened inside the fallback
+            // (an unclosed html-owned <b>) yields so its marker lands inside the emoji's
+            // region — the pinned tight close — while a Markdown container's own emphasis
+            // marker (html = false) blocks. The closer can sit inside that container
+            // (`*<tg-emoji …></tg-emoji>*`, the emphasis wrapping the closer), and
+            // completing it from under the container left the container's own close
+            // removing nothing — the ArrayDeque-empty crash. The closer goes literal
+            // there; the emoji completes at its own boundary instead (the HTML and
+            // entities twins probe their container-owned entries the same way)
+            var top: OpenAnchor? = null
+            for (index in openEntities.indices.reversed()) {
+                val candidate = openEntities[index]
+                if (candidate is OpenEmphasisMarker && !candidate.html) break
+                if (candidate is OpenAnchor && candidate.emoji) {
+                    top = candidate
+                    break
+                }
+            }
+            top ?: return escapeTextInContext(tag)
             completeOpenedAfter(top.seq)
             openEntities.removeLast()
             return when {
@@ -2190,7 +2411,8 @@ internal class Visitor(
         if (sb.isEmpty()) {
             precededByUnderscore
         } else {
-            endsWithUnescapedUnderscore(sb) && lastUnderscoreEmission != UnderscoreEmission.U_CLOSE
+            (endsWithUnescapedUnderscore(sb) && lastUnderscoreEmission != UnderscoreEmission.U_CLOSE) ||
+                atEmojiOpenerTail()
         }
 
     // Whether the output ends with an unescaped '||' — a just-closed spoiler entity's
@@ -2199,16 +2421,17 @@ internal class Visitor(
     // twin's problem). Content pipes always escape (\|) at code depth zero, so an
     // unescaped trailing pair is necessarily a marker — and at code depth above zero a
     // spoiler tag never reaches this check (its silent-entry branch fires first)
-    private fun atSpoilerGlue(): Boolean {
-        if (sb.length < 2 || sb[sb.length - 1] != '|' || sb[sb.length - 2] != '|') return false
-        var backslashes = 0
-        var index = sb.length - 3
-        while (index >= 0 && sb[index] == '\\') {
-            backslashes++
-            index--
-        }
-        return backslashes % 2 == 0
-    }
+    private fun atSpoilerGlue(): Boolean = htmlCodeDepth == 0 && (endsWithUnescapedSpoilerMark(sb) || atEmojiOpenerTail())
+
+    // Whether the output ends with a custom-emoji opener (![): the tag and image emoji
+    // paths are this format's only raw ![ emissions (text escapes both characters), and
+    // a fallback that an opener like this one sits inside is tag-bearing — never a
+    // single emoji — so the entity is certain to degrade and delete the pair again
+    // (deleteRange). An opener emitted behind it would fuse with the markers before it
+    // once that deletion runs (the `_![__` shape that collapses into `___`, which tdlib
+    // re-pairs as underline+italic and cannot pair back at the closers), so it takes
+    // the silent degradation exactly like a direct marker tail
+    private fun atEmojiOpenerTail(): Boolean = sb.endsWith("![")
 
     // Drops a closing underscore-family entity's markers entirely: the opener rewinds
     // (its position is recorded on the entry), the closer never emits. Safe only where
@@ -2285,7 +2508,9 @@ internal class Visitor(
         if (depth + 1 >= MAX_RENDER_DEPTH) {
             escapedPlainText(node).trimEnd('\n')
         } else {
-            val visitor = Visitor(depth + 1, options, inListItem = inListItem)
+            // nestedInQuote: the child renders inside this quote — a nested quote keeps
+            // its lead but drops its expandable tail (see the constructor's nestedInQuote)
+            val visitor = Visitor(depth + 1, options, inListItem = inListItem, nestedInQuote = true)
             node.accept(visitor)
             visitor.output().trimEnd('\n')
         }

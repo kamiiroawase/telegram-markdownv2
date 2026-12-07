@@ -28,7 +28,11 @@ private enum class Kind { BOLD, ITALIC, UNDERLINE, STRIKE, CODE, PRE, TEXTURL, B
  * - ">" may open a quote only while can_start_blockquote holds: set at message start
  *   and by an unescaped newline, cleared by any ordinary character, untouched by the
  *   reserved markers and CR;
- * - a newline inside a quote ends any open entity unless the next char is ">";
+ * - a newline inside a quote ends any open entity unless the next char is ">" — the
+ *   one exception being the expandability mark: a spoiler that opened in the last two
+ *   characters of the quote's final line closes there and the quote ships as
+ *   expandable_blockquote (the same rule tdlib's parse_markdown_v2 applies, at a
+ *   newline and at end of input alike);
  * - a link's "](url)" tail is scanned by a dedicated loop that stops at the unescaped
  *   ")";
  * - the input may not end with an open entity.
@@ -43,6 +47,10 @@ internal fun assertTelegramParseable(
     var haveBlockquote = false
     var canStart = true
     var index = 0
+    // Input index where the open SPOILER's "||" began, or -1 — the expandability mark is
+    // read from a spoiler whose opener sits exactly two bytes before a quote-ending
+    // newline (three, with \r between, the CRLF variant tdlib also takes)
+    var spoilerMarkIndex = -1
 
     // The NUL past-the-end read of std::string's operator[] — past-the-end looks like
     // U+0000, which matches none of the marker comparisons below
@@ -102,6 +110,24 @@ internal fun assertTelegramParseable(
                 else -> false // BLOCKQUOTE never ends at its own marker
             }
         if (isEnd) {
+            // The expandability mark: a spoiler that opened in the last two bytes before
+            // this quote-ending newline closes there and the quote ships expandable —
+            // tdlib's one ExpandableBlockQuote assignment. The blockquote must sit
+            // directly beneath (the mark is the quote's own trailing shape)
+            if (c == '\n' && top == Kind.SPOILER) {
+                val markHere =
+                    spoilerMarkIndex == index - 2 ||
+                        (spoilerMarkIndex == index - 3 && index > 0 && output[index - 1] == '\r')
+                if (markHere && stack.size >= 2 && stack[stack.size - 2] == Kind.BLOCKQUOTE) {
+                    stack.removeLast() // the mark's spoiler
+                    stack.removeLast() // the blockquote closes with it (tdlib's ExpandableBlockQuote branch)
+                    spoilerMarkIndex = -1
+                    haveBlockquote = false
+                    canStart = true
+                    index++
+                    continue
+                }
+            }
             if (c == '\n' && top != Kind.BLOCKQUOTE) {
                 throw AssertionError("newline inside a quote ends a $top entity ($context): $output")
             }
@@ -112,6 +138,7 @@ internal fun assertTelegramParseable(
 
                 Kind.SPOILER -> {
                     index++
+                    spoilerMarkIndex = -1
                 }
 
                 Kind.PRE -> {
@@ -182,6 +209,7 @@ internal fun assertTelegramParseable(
 
             '|' -> {
                 if (at(index + 1) == '|') {
+                    spoilerMarkIndex = index
                     stack.addLast(Kind.SPOILER)
                     index += 2
                 } else {
@@ -237,7 +265,18 @@ internal fun assertTelegramParseable(
             }
         }
     }
-    // EOF: a trailing blockquote closes here; anything else open is an error
+    // EOF: a trailing blockquote closes here; anything else open is an error. The one
+    // exception mirrors tdlib's end-of-input arm — a spoiler that opened in the last two
+    // bytes of the message closes as the expandability mark and the quote ships expandable
+    if (haveBlockquote && stack.isNotEmpty() && stack.last() == Kind.SPOILER &&
+        (
+            spoilerMarkIndex == output.length - 2 ||
+                (spoilerMarkIndex == output.length - 3 && output[output.length - 1] == '\r')
+        )
+    ) {
+        stack.removeLast()
+        spoilerMarkIndex = -1
+    }
     if (haveBlockquote && stack.isNotEmpty() && stack.last() == Kind.BLOCKQUOTE) stack.removeLast()
     if (stack.isNotEmpty()) {
         throw AssertionError("Can't find end of the ${stack.last()} entity ($context): $output")
@@ -259,10 +298,11 @@ internal fun removeEscapes(text: String): String =
         }
     }
 
-// The tag set Telegram's HTML parse mode documents support for (br included: this
-// library emits a plain newline, but the parser accepts the tag)
+// The tag set Telegram's HTML parse mode documents support for — tdlib's parse_html
+// start-tag table verbatim (no <br>: the server answers "Unsupported start tag" for it,
+// which is why this library emits a plain newline instead of the tag)
 private val HTML_SUPPORTED_TAGS =
-    setOf("b", "i", "u", "s", "code", "pre", "a", "blockquote", "tg-spoiler", "tg-emoji", "br")
+    setOf("b", "strong", "i", "em", "s", "strike", "del", "u", "ins", "code", "pre", "a", "blockquote", "tg-spoiler", "tg-emoji", "span")
 
 private val HTML_ENTITY = Regex("^&(amp|lt|gt|quot|#[0-9]+|#[xX][0-9a-fA-F]+);")
 

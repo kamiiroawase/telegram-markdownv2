@@ -126,7 +126,32 @@ public object MarkdownV2 {
             return renderPlainText(document, maxLength)
         }
 
-        return truncated.trimEnd() + "…"
+        val trimmed = truncated.trimEnd()
+        if (endsWithUnescapedSpoilerMark(trimmed)) {
+            // The ellipsis must not glue onto a quote line ending in spoiler markup: after
+            // an expandable quote's "||" mark it would sit INSIDE the mark's spoiler (the
+            // mark is only read at the line end), leaving it unterminated — the 400 "Can't
+            // find end of the Spoiler entity". With room the ellipsis takes a newline lead
+            // (the same one the closers take past a quote line); one character short of it,
+            // the truncation re-runs with the lead's width reserved so the mark survives
+            return if (trimmed.length + 2 <= maxLength) {
+                trimmed + "\n…"
+            } else {
+                val retried =
+                    if (document is Document) {
+                        renderBlocks(document.firstChild, maxLength - 2, 0, retriable = true, options)
+                    } else {
+                        truncateBlock(document, maxLength - 2, options)
+                    }
+                val retryTrimmed = retried.trimEnd()
+                when {
+                    retryTrimmed.isEmpty() -> renderPlainText(document, maxLength - 2)
+                    endsWithUnescapedSpoilerMark(retryTrimmed) -> retryTrimmed + "\n…"
+                    else -> retryTrimmed + "…"
+                }
+            }
+        }
+        return trimmed + "…"
     }
 
     /**
@@ -281,6 +306,11 @@ public object MarkdownV2 {
             separatorNeeded = { head, piece ->
                 head.isNotEmpty() && !head.endsWith("\n") && (piece.startsWith(">") || piece.startsWith("**>"))
             },
+            // The footer twin: an expandable quote's "||" mark is read only at its line's
+            // end — a footer glued after it would sit inside the mark's spoiler and leave
+            // it unterminated (the 400), so the footer takes a newline lead, staying on
+            // its own line after the quote ends
+            tailSeparatorNeeded = { piece -> endsWithUnescapedSpoilerMark(piece) },
         )
 
     /**

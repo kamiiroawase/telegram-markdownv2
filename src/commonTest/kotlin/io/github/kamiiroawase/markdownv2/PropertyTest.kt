@@ -2,6 +2,7 @@ package io.github.kamiiroawase.markdownv2
 
 import kotlin.random.Random
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
@@ -205,17 +206,51 @@ class PropertyTest {
 
             // Chunking at assorted limits
             for (limit in intArrayOf(12, 60, maxMessageLength)) {
-                MarkdownV2.renderChunked(content, limit).forEach { piece ->
+                val mdPieces = MarkdownV2.renderChunked(content, limit)
+                mdPieces.forEach { piece ->
                     assertTrue(piece.length <= limit, context("mdv2 chunk $limit"))
                     assertTelegramParseable(piece, context("mdv2 chunk $limit"))
                 }
-                TelegramHtml.renderChunked(content, limit).forEach { piece ->
+                val htmlPieces = TelegramHtml.renderChunked(content, limit)
+                htmlPieces.forEach { piece ->
                     assertTrue(piece.length <= limit, context("html chunk $limit"))
                     assertTelegramHtmlParseable(piece, context("html chunk $limit"))
                 }
-                TelegramEntities.renderChunked(content, limit).forEach { piece ->
+                val entPieces = TelegramEntities.renderChunked(content, limit)
+                entPieces.forEach { piece ->
                     assertTrue(piece.text.length <= limit, context("entities chunk $limit"))
                     assertEntitiesValid(piece, context("entities chunk $limit"))
+                }
+                // The no-loss invariant the class header promises: the pieces joined and
+                // de-formatted carry exactly the display text the full render carries.
+                // Compared whitespace-squashed — the documented exceptions (blank lines
+                // dropped at code-block seams, whitespace-only pieces dropped as
+                // unsendable) are pure whitespace — and only at limits where no
+                // documented tier fires: below 40 the structural-marker drop at tiny
+                // limits is a documented exception, above it every piece must round-trip
+                if (limit >= 40) {
+                    val mdRef = squash(deformat(MarkdownV2.render(content)))
+                    assertEquals(
+                        mdRef,
+                        squash(mdPieces.joinToString("") { deformat(it) }),
+                        context("mdv2 chunk loss $limit"),
+                    )
+                    val htmlRef = squash(deformatHtml(TelegramHtml.render(content)))
+                    assertEquals(
+                        htmlRef,
+                        squash(htmlPieces.joinToString("") { deformatHtml(it) }),
+                        context("html chunk loss $limit"),
+                    )
+                    // entities tier: a structured piece carries its link targets as
+                    // entities (invisible in the text) while a flattened piece re-inserts
+                    // the URL as text — the no-target-loss trade plainText makes — so the
+                    // strict equality the string formats hold reduces to an in-order
+                    // subsequence: nothing of the render text may drop or reorder
+                    val entRef = squash(TelegramEntities.render(content).text)
+                    assertTrue(
+                        isSubsequence(entRef, squash(entPieces.joinToString("") { it.text })),
+                        context("entities chunk loss $limit"),
+                    )
                 }
             }
 
@@ -232,4 +267,27 @@ class PropertyTest {
             }
         }
     }
+}
+
+// Whitespace-squashed text: the comparison shape of the no-loss chunking invariant —
+// the documented lossless-chunking exceptions are pure whitespace, so squashing reduces
+// the check to "no visible character dropped, reordered or duplicated"
+private fun squash(text: String): String =
+    buildString(text.length) {
+        for (char in text) {
+            if (!char.isWhitespace()) append(char)
+        }
+    }
+
+// Whether every character of [needle] appears in [haystack] in order
+private fun isSubsequence(
+    needle: String,
+    haystack: String,
+): Boolean {
+    if (needle.isEmpty()) return true
+    var at = 0
+    for (char in haystack) {
+        if (char == needle[at] && ++at == needle.length) return true
+    }
+    return false
 }

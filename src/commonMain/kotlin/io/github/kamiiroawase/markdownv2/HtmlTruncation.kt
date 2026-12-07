@@ -416,6 +416,9 @@ private fun shrinkHtmlParagraph(
 
     val sb = StringBuilder(prefix)
     val group = mutableListOf<Node>()
+    // Cross-group closers drop before any render: a group renders on its own here, where
+    // the closer would literalize into visible junk (see InlineTagPairs)
+    val pairs = inlineTagPairsOf(node)
     var child = node.firstChild
     while (child != null) {
         if (child is SoftLineBreak || child is HardLineBreak) {
@@ -430,7 +433,7 @@ private fun shrinkHtmlParagraph(
             if (sb.isNotEmpty() && sb.length + 1 <= budget) {
                 sb.append('\n')
             }
-        } else {
+        } else if (!pairs.crossGroupClosers.contains(child)) {
             group += child
         }
         child = child.next

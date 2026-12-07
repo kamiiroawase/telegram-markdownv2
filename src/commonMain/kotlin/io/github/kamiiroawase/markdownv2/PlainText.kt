@@ -46,14 +46,37 @@ import org.commonmark.node.ThematicBreak
  * never carries the ` (url)` suffix beside a non-blank fallback (the fallback IS the
  * visible text; the internal URL never surfaces there, the line deformat draws too),
  * while a blank fallback still degrades to the bare destination like every other blank
- * label (the renderer's own empty-fallback trade).
+ * label (the renderer's own empty-fallback trade). A run of sibling inline nodes walks
+ * as one sequence through [plainText] — a tag pair spanning siblings must resolve
+ * within a single walk (see appendPlainSequence).
  */
 internal fun appendPlainText(
     sb: StringBuilder,
     node: Node,
 ) {
+    appendPlainSequence(sb, listOf(node))
+}
+
+// The sequence twin carrying ONE walk over several sibling nodes — the shape every
+// flatten fallback feeds it: an inline group's atoms. A raw tag pair spanning sibling
+// nodes (what the pair-unit machinery keeps together, and a line group holds whole)
+// resolves inside the walk exactly as the renderer resolves it in one output; walked
+// per node, an anchor opener alone finds no label behind it and degrades to its bare
+// URL while the label still waits in the next atom, and the closer literalizes — the
+// pair tears in the flattened text
+private fun appendPlainSequence(
+    sb: StringBuilder,
+    nodes: List<Node>,
+) {
     val stack = ArrayDeque<Any>()
-    stack.addLast(node)
+    // Push reversed so the nodes pop in document order, their children beneath (the
+    // pushChildrenReversed order)
+    nodes.asReversed().forEach(stack::addLast)
+    // Open raw-HTML tags this walk has entered: the tag kinds the renderers map resolve
+    // like their formatted display does (see resolveOpenTag), a matched closer resolving
+    // its opener and an unclosed one at end of walk mirroring the output-time completion.
+    // LIFO: the renderers' entities close innermost first
+    val openTags = ArrayDeque<PlainOpenTag>()
     // Depth of open link/image scopes: CommonMark cannot nest them, so this stays 0/1 in
     // practice — hand-built ASTs may nest, and there only the outermost target survives,
     // matching the renderer's nested-link degradation to label text
@@ -82,8 +105,14 @@ internal fun appendPlainText(
                 // marker popped, so everything from the push position is their text
                 val label = sb.substring(current.start)
                 if (label.isBlank()) {
-                    sb.setLength(current.start)
-                    sb.append(current.url)
+                    // The renderer's blank-label trade: the outermost link/image degrades
+                    // to its bare destination, while one nested behind a real link drops
+                    // the destination with the label (nothing displays — the nested
+                    // label never becomes a link, so its URL has nowhere to show)
+                    if (openLinks == 0) {
+                        sb.setLength(current.start)
+                        sb.append(current.url)
+                    }
                 } else if (current.suffixWithUrl && openLinks == 0 && label != current.url) {
                     // A label that IS the destination (an autolink, or an [u](u) spelling)
                     // already shows the URL as its visible text — the suffix would
@@ -107,10 +136,78 @@ internal fun appendPlainText(
             is HtmlInline -> {
                 // Comments, declarations and processing instructions carry no visible
                 // text — the same "<!"/"<?" prefixes the renderer drops
-                // (renderHtmlInline); every other tag stays literal
-                val literal = current.literal.trimStart()
+                // (renderHtmlInline). The tags the renderers map resolve to the text
+                // their formatted display shows: matched pairs contribute no markup
+                // themselves (formatting is invisible in plain text), <br> breaks the
+                // line, a matched anchor resolves to `label (url)` — the same
+                // no-target-loss trade the Link branch makes — and a matched custom-emoji
+                // tag to its fallback (blank fallback degrading to the bare URL, the
+                // image carve-out). An orphan closer, an unknown or self-closing tag
+                // stays literal — exactly what the renderer displays for it; an anchor
+                // nested inside a link stays literal too (the renderer literalizes it,
+                // links cannot nest), and a custom-emoji tag inside a link keeps its
+                // fallback text alone
+                val literal = current.literal.trim()
                 if (!literal.startsWith("<!") && !literal.startsWith("<?")) {
-                    sb.append(current.literal)
+                    val tag = parseHtmlTag(literal)
+                    when {
+                        tag == null || tag.selfClosing -> {
+                            sb.append(current.literal)
+                        }
+
+                        tag.name == "br" && !tag.closing -> {
+                            sb.append('\n')
+                        }
+
+                        tag.closing -> {
+                            val kind = plainTagKindOf(tag)
+                            if (kind == null || !resolveOpenTag(sb, openTags, kind)) {
+                                sb.append(current.literal)
+                            }
+                        }
+
+                        else -> {
+                            when (val kind = plainTagKindOf(tag)) {
+                                null -> {
+                                    sb.append(current.literal)
+                                }
+
+                                PlainTagKind.ANCHOR -> {
+                                    if (openLinks > 0) {
+                                        sb.append(current.literal)
+                                    } else {
+                                        openTags.addLast(
+                                            PlainOpenTag(kind, extractAttribute(tag.attrs, "href")?.let(::decodeHtmlEntities), sb.length),
+                                        )
+                                    }
+                                }
+
+                                PlainTagKind.CUSTOM_EMOJI -> {
+                                    // An id-less or invalid id literalizes in the render
+                                    // (the server ignores such an entity), so the plain
+                                    // view keeps the tag text and pushes nothing — the
+                                    // orphan closer literalizes the same way
+                                    if (openLinks > 0 || tgEmojiIdOf(tag.attrs) == null) {
+                                        sb.append(current.literal)
+                                    } else {
+                                        openTags.addLast(
+                                            PlainOpenTag(
+                                                kind,
+                                                extractAttribute(tag.attrs, "emoji-id")
+                                                    ?.let(::decodeHtmlEntities)
+                                                    ?.let { TG_EMOJI_URL_PREFIX + it },
+                                                sb.length,
+                                            ),
+                                        )
+                                    }
+                                }
+
+                                else -> {
+                                    openTags.addLast(PlainOpenTag(kind, null, sb.length))
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -168,9 +265,13 @@ internal fun appendPlainText(
                 // visit(image) makes there (the rewind drops the whole custom-emoji shape
                 // and the URL is the only text left). Any other destination — an invalid
                 // id the renderer itself treats as an ordinary image included — keeps
-                // the ordinary image handling
+                // the ordinary image handling. An image nested inside a link (the README
+                // badge shape [![alt](img)](target)) degrades to its alt text only — the
+                // img URL never displays, so the suffix suppresses exactly where the
+                // renderer suppresses it (a blank alt still degrades to the destination,
+                // the only shape the nested render shows it at)
                 if (!destination.isNullOrEmpty() && tgEmojiUrlIdOf(destination) == null) {
-                    stack.addLast(UrlFallback(destination, sb.length, suffixWithUrl = true))
+                    stack.addLast(UrlFallback(destination, sb.length, suffixWithUrl = openLinks == 0))
                     openLinks++
                 } else if (!destination.isNullOrEmpty()) {
                     stack.addLast(UrlFallback(destination, sb.length, suffixWithUrl = false))
@@ -183,6 +284,111 @@ internal fun appendPlainText(
                 pushBlockChildrenReversed(current as Node, stack)
             }
         }
+    }
+    // Tags still open at end of walk: the renderers complete them at output time over
+    // whatever text followed, so their resolution runs here — an anchor's label gains the
+    // " (url)" tail, a custom emoji's blank fallback degrades to the bare URL, formatting
+    // kinds resolve to their text as-is. LIFO, the order the completions close in
+    while (openTags.isNotEmpty()) {
+        resolvePlainOpenTag(sb, openTags.removeLast())
+    }
+}
+
+// The canonical kind a raw inline tag resolves to in the plain view — the renderers'
+// mapped vocabulary, with <span> admitted only as the tg-spoiler alias: an opening tag
+// must carry class="tg-spoiler" (any other span literalizes, tdlib 400s on it), while
+// its closing tag matches by name alone
+private fun plainTagKindOf(tag: TagParts): PlainTagKind? =
+    when {
+        tag.name == "span" -> {
+            if (tag.closing || extractAttribute(tag.attrs, "class") == "tg-spoiler") {
+                PlainTagKind.FORMATTING
+            } else {
+                null
+            }
+        }
+
+        tag.name in setOf("b", "strong", "i", "em", "s", "strike", "del", "u", "ins", "code", "kbd", "samp", "tt", "tg-spoiler") -> {
+            PlainTagKind.FORMATTING
+        }
+
+        tag.name == "a" -> {
+            PlainTagKind.ANCHOR
+        }
+
+        tag.name == "tg-emoji" -> {
+            PlainTagKind.CUSTOM_EMOJI
+        }
+
+        else -> {
+            null
+        }
+    }
+
+private enum class PlainTagKind {
+    FORMATTING,
+    ANCHOR,
+    CUSTOM_EMOJI,
+}
+
+// One open raw-HTML tag the walk has entered: its kind, the URL an ANCHOR/CUSTOM_EMOJI
+// resolves to (null when there is none to show — href-less, or suppressed inside a
+// link), and where its label region starts in the output
+private class PlainOpenTag(
+    val kind: PlainTagKind,
+    val url: String?,
+    val start: Int,
+)
+
+// Resolves the innermost open tag of [kind]: crossed openers pop silently (the
+// renderers close them in order, their text already placed); false when nothing open
+// matches — the closer is an orphan the caller keeps literal, exactly what the renderer
+// displays for it
+private fun resolveOpenTag(
+    sb: StringBuilder,
+    openTags: ArrayDeque<PlainOpenTag>,
+    kind: PlainTagKind,
+): Boolean {
+    while (openTags.isNotEmpty()) {
+        val open = openTags.removeLast()
+        if (open.kind == kind) {
+            resolvePlainOpenTag(sb, open)
+            return true
+        }
+    }
+    return false
+}
+
+// The display a mapped tag's region resolves to: formatting kinds contribute their text
+// alone; an anchor resolves like the Link branch — `label (url)`, a blank label degrading
+// to the bare URL, a label equal to its URL (an autolink's shape) staying the single URL;
+// a custom emoji tag resolves to its fallback alone (a blank fallback degrading to the
+// bare URL, the visit(image) trade)
+private fun resolvePlainOpenTag(
+    sb: StringBuilder,
+    open: PlainOpenTag,
+) {
+    val url = open.url ?: return
+    if (url.isEmpty()) return
+    val label = sb.substring(open.start)
+    when (open.kind) {
+        PlainTagKind.ANCHOR -> {
+            if (label.isBlank()) {
+                sb.setLength(open.start)
+                sb.append(url)
+            } else if (label != url) {
+                sb.append(" (").append(url).append(')')
+            }
+        }
+
+        PlainTagKind.CUSTOM_EMOJI -> {
+            if (label.isBlank()) {
+                sb.setLength(open.start)
+                sb.append(url)
+            }
+        }
+
+        else -> {}
     }
 }
 
@@ -203,13 +409,15 @@ private class PlainBlockSeparator(
     val separator: String,
 )
 
-// Multi-node convenience over [appendPlainText] for the truncation and chunking fallback
-// paths, which flatten whole nodes or node groups; the nodes are an inline group's atoms,
-// so no boundary separates them (the space between them is their own leading/trailing
-// whitespace, content the losslessness guarantee keeps)
+// Multi-node convenience for the truncation and chunking fallback paths, which flatten
+// whole nodes or node groups; the nodes are an inline group's atoms, so no boundary
+// separates them (the space between them is their own leading/trailing whitespace,
+// content the losslessness guarantee keeps). ONE walk carries them all (see
+// appendPlainSequence): per-node walks would tear a raw tag pair that spans siblings —
+// the opener's walk completing alone and the closer's finding nothing to match
 internal fun plainText(nodes: List<Node>): String {
     val sb = StringBuilder()
-    nodes.forEach { appendPlainText(sb, it) }
+    appendPlainSequence(sb, nodes)
     return sb.toString()
 }
 

@@ -65,6 +65,7 @@ private fun chunkBlockInto(
     depth: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    nestedInQuote: Boolean = false,
 ) {
     when {
         node.isFenceWrappedBlock() -> {
@@ -76,7 +77,7 @@ private fun chunkBlockInto(
         }
 
         node is BlockQuote -> {
-            chunkQuote(node, maxLength, depth, options, acc)
+            chunkQuote(node, maxLength, depth, options, acc, nestedInQuote)
         }
 
         node is Heading -> {
@@ -167,23 +168,24 @@ internal class ChunkAccumulator {
     }
 }
 
-// The flatten seam's text source: the node's plain text when it carries any, otherwise
-// the de-formatted render — a thematic break renders a visible em-dash line but extracts
-// to no plain text, so a plain-text-only source skipped it as no-content and an
-// over-limit break chunked to zero pieces. Deriving the fallback from the render keeps
-// the two in sync by construction; the de-format resolves the render's entities and
-// escapes losslessly, and never throws. Truncation keeps its plain-text-only fallback:
-// it drops by design, and there the break's decoration yielding to real text is the
-// better cut (the full document's text fills the budget in document order)
+// The flatten seam's text source: the de-formatted render — the text the node's own
+// display carries. The plain-text AST extraction the pipelines use elsewhere is the
+// wrong source here: it walks structure without rendering it, so a list's bullet
+// markers (rendered per item, not carried by any node) drop out of the flattened text
+// while the full render's own de-format keeps them — the flatten would disagree with
+// the display it is flattening. A thematic break renders a visible em-dash line but
+// extracts to no plain text, so a plain-text-only source skipped it as no-content and
+// an over-limit break chunked to zero pieces; the render-derived source keeps the two
+// in sync by construction. The de-format resolves the render's entities and escapes
+// losslessly, and never throws
 private fun flattenTextOf(
     node: Node,
     depth: Int,
     options: RenderOptions,
+    nestedInQuote: Boolean = false,
 ): String {
-    val text = plainText(listOf(node))
-    if (text.isNotBlank()) return text
-    val rendered = renderBlock(node, depth, options)
-    return if (rendered.isBlank()) text else deformat(rendered)
+    val rendered = renderBlock(node, depth, options, nestedInQuote = nestedInQuote)
+    return if (rendered.isBlank()) "" else deformat(rendered)
 }
 
 // Last-resort seam: fully escaped text is valid MarkdownV2 at any atomic cut, so
@@ -346,33 +348,45 @@ private fun chunkQuote(
     depth: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    nestedInQuote: Boolean = false,
 ) {
     // Whether any child placed content (mirrors visit(blockQuote)'s pieces.isEmpty()
     // test for the bare-marker fallback below)
     var content = false
     // The expandable "**" rides the quote's first placed line (see
-    // expandableQuoteMarkerOf); consumed by whichever emission places it, and yielded
-    // outright where its two characters have no reserved room — the structured seam and
-    // the tiny limits below budget their pieces to the bare "> " prefix exactly
+    // expandableQuoteMarkerOf) and the expandability mark "||" its last placed line (see
+    // expandableQuoteTailOf); both consumed by whichever emission places them, and
+    // yielded outright where their characters have no reserved room — the structured
+    // seam and the tiny limits below budget their pieces to the bare "> " prefix
+    // exactly. Every placement below budgets against effMax, the limit minus the mark's
+    // width, so the mark always fits the final piece; a nested quote (whose single
+    // glued entity the outermost spelling owns) emits neither end
     var lead = expandableQuoteMarkerOf(quote)
+    val rawTail = expandableQuoteTailOf(quote)
+    // The mark yields at tiny limits, the same trade the lead makes: below room for
+    // "> " plus one escape unit beside it, no seam can reserve its width — reserving
+    // anyway would push every downstream budget under its own unit floor
+    val tail = if (nestedInQuote || maxLength - rawTail.length < 4) "" else rawTail
+    val effMax = maxLength - tail.length
     var node = quote.firstChild
     while (node != null) {
         // renderBlock already trims trailing newlines — the same shape renderQuoteChild
         // packs on the full-render side; edge whitespace of the child's text is content
         // and stays (the parser never forms it; a whitespace-only child skips here and
-        // in visit(blockQuote) alike)
-        val rendered = renderBlock(node, depth + 1, options)
+        // in visit(blockQuote) alike). nestedInQuote: the child renders inside this
+        // quote, so a nested quote drops its own expandable tail
+        val rendered = renderBlock(node, depth + 1, options, nestedInQuote = true)
         if (rendered.isNotBlank()) {
             val nested = node is BlockQuote
             val prefixed = prefixQuoteLevel(nested, rendered)
             val separator = if (acc.current.isEmpty()) "" else "\n>\n"
-            if (acc.current.length + lead.length + separator.length + prefixed.length <= maxLength) {
+            if (acc.current.length + lead.length + separator.length + prefixed.length <= effMax) {
                 acc.appendRendered(lead + separator + prefixed)
                 lead = ""
                 content = true
             } else {
                 acc.flush()
-                if (lead.length + prefixed.length <= maxLength) {
+                if (lead.length + prefixed.length <= effMax) {
                     acc.appendRendered(lead + prefixed)
                     lead = ""
                     content = true
@@ -382,15 +396,15 @@ private fun chunkQuote(
                     // The expandable lead rides the seam's first placed piece — the
                     // seam reserves its width while it is pending — and yields only
                     // when nothing placed can fit it
-                    if (appendStructuredQuoteChild(node, rendered, nested, maxLength, depth, options, acc, lead)) {
+                    if (appendStructuredQuoteChild(node, rendered, nested, effMax, depth, options, acc, lead)) {
                         lead = ""
                         content = true
                     } else {
                         // Untrimmed, same trade as the list path above; flattenTextOf for
                         // the same renders-but-extracts-to-nothing shapes (a lone break)
-                        val text = flattenTextOf(node, depth + 1, options)
+                        val text = flattenTextOf(node, depth + 1, options, nestedInQuote = true)
                         if (text.isNotBlank()) {
-                            chunkQuotedText(text, maxLength, acc, lead)
+                            chunkQuotedText(text, effMax, acc, lead)
                             lead = ""
                             content = true
                         }
@@ -407,6 +421,13 @@ private fun chunkQuote(
         // The expandable marker is 3 characters: at a limit too small for it the flag
         // yields and the bare regular marker ships — the tiny-limit trade
         acc.appendRendered(if (lead.isEmpty() || lead.length + 1 <= maxLength) "$lead>" else ">")
+    } else if (tail.isNotEmpty() && acc.current.isNotEmpty()) {
+        // The expandability mark closes the quote's last placed line — the piece still
+        // open in the accumulator (its width was reserved at every placement), so the
+        // following document content packs behind it and the piece stays within
+        // maxLength. The isNotEmpty guard keeps a bare "||" — an unterminated spoiler
+        // the server rejects — from ever shipping alone
+        acc.current.append(tail)
     }
 }
 
@@ -467,7 +488,7 @@ private fun appendStructuredQuoteChild(
         return false
     }
     val temp = ChunkAccumulator()
-    chunkBlockInto(node, rendered, innerLimit, depth + 1, options, temp)
+    chunkBlockInto(node, rendered, innerLimit, depth + 1, options, temp, nestedInQuote = true)
     val pieces = temp.finish()
     if (pieces.isEmpty()) return false
 
@@ -766,7 +787,10 @@ private fun chunkParagraph(
     acc.appendRendered(prefix)
     // How much of current is still just the un-glued prefix
     var bare = prefix.length
-    for (group in lineGroups(node)) {
+    // The paragraph's tag-pair structure: the groups come without the cross-group
+    // closers (lineGroupsOf), and the inline seam renders each in-group pair as one unit
+    val pairs = inlineTagPairsOf(node)
+    for (group in lineGroupsOf(node, pairs)) {
         if (group.isEmpty()) continue
         val rendered = renderInlineGroup(group, options)
         // A group that renders to nothing (a lone comment, an empty-alt empty-URL image)
@@ -786,7 +810,7 @@ private fun chunkParagraph(
                 acc.appendRendered(rendered)
             } else {
                 // chunkInlineGroup consumes the still-un-glued prefix, if any
-                chunkInlineGroup(group, maxLength, options, acc)
+                chunkInlineGroup(group, maxLength, options, acc, pairs)
                 bare = 0
             }
         }
@@ -806,99 +830,106 @@ private fun chunkParagraph(
     }
 }
 
-// Soft/hard breaks delimit line groups; consecutive breaks cannot occur in CommonMark
-// (a blank line closes the paragraph), so skipped empty groups lose nothing
-private fun lineGroups(node: Node): List<List<Node>> {
-    val groups = mutableListOf<List<Node>>()
-    val group = mutableListOf<Node>()
-    var child = node.firstChild
-    while (child != null) {
-        if (child is SoftLineBreak || child is HardLineBreak) {
-            groups += group.toList()
-            group.clear()
-        } else {
-            group += child
-        }
-        child = child.next
-    }
-    groups += group.toList()
-    return groups
-}
-
 /**
- * A line group larger than the message: pack whole inline nodes; a single node larger than
- * the message flattens to escaped text. Each node renders with its entities completed by
- * its own visitor, so a boundary between nodes never splits an entity (pathological HTML
- * pairs spanning nodes degrade to literal closers — the same trade as the depth-flattening
- * paths in Visitor). [acc].current arrives either empty or holding only a heading prefix (the
+ * A line group larger than the message: pack whole inline units; a single unit larger than
+ * the message flattens to escaped text. A unit is one node — or, when [pairs] marks a
+ * balanced raw HTML tag pair in this group, everything from the opener through its closer,
+ * a cross-group pair's opener through its group's end (see InlineTagPairs). Each unit
+ * renders with its entities completed by its own visitor,
+ * so a boundary between units never splits an entity; a unit that fits keeps its link or
+ * emphasis whole, one that does not flattens with the link target intact (`label (url)`).
+ * [acc].current arrives either empty or holding only a heading prefix (the
  * lead): content packs after the lead, and the lead never becomes a standalone piece — it
- * stays glued to whichever node flattens next, or is dropped outright when the first node
- * fits the limit only without it (a bare marker piece is the wrong shape either way, and
- * keeping the node's rendered structure beats keeping the marker).
+ * stays glued to whichever unit flattens next, riding the flattened text when a unit fits
+ * the limit only without it (a bare marker piece is the wrong shape either way; the marker
+ * itself yields only at the tiny limits no flatten can reserve its width at, the same trade
+ * flattenWithLead documents).
  *
  * The lead is tracked by flag, not by length: once real content has packed, current holds
  * text the drop-and-flatten branches must not treat as the disposable marker — and a
  * length comparison alone cannot tell "the lead" from "content exactly as long as the
  * lead was", because the lead-drop branch deliberately reuses the lead's room for the
- * node that fit without it.
+ * unit that fit without it.
  */
 private fun chunkInlineGroup(
     nodes: List<Node>,
     maxLength: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    pairs: InlineTagPairs,
 ) {
     // Length of the un-glued lead current starts with (a heading prefix, or 0 when it
     // starts empty); 0 from the moment any real content packs
     var lead = acc.current.length
-    for (node in nodes) {
-        // A fresh visitor renders each node, so the glue this chunk's trailing backtick
-        // would form with the node's opening one is invisible to it — pass the seam
+    var nodeIndex = 0
+    while (nodeIndex < nodes.size) {
+        val node = nodes[nodeIndex]
+        // The unit runs from this node through its matching closer (the same group — the
+        // pair scan never spans groups), or is the node alone. A cross-group pair's
+        // opener is the one wider shape: its closer sits in a later group, so the unit
+        // runs to THIS group's end — everything after rides inside the entity the opener
+        // opened, the visitor's completion closing it at the group boundary (the exact
+        // shape the group-fit path above ships). Splitting at the opener instead would
+        // render it alone, its blank label degrading to the bare URL with the real
+        // label stranded plain in the next piece
+        val end =
+            pairs.runEnd[node]?.let { closer -> nodes.indexOfFirst { it === closer } }
+                ?: if (node in pairs.crossGroupOpeners) nodes.size - 1 else nodeIndex
+        val unit: List<Node> = if (end > nodeIndex) nodes.subList(nodeIndex, end + 1) else listOf(node)
+        // A fresh visitor renders each unit, so the glue this chunk's trailing backtick
+        // would form with the unit's opening one is invisible to it — pass the seam
         // state in (`x` packed directly against `y` would glue ``), and the underscore
         // twin for a trailing '_'/'__' closer (an <i> atom completing directly before
         // the next atom's emphasis opener would glue; see Visitor.atUnderscoreGlue)
         val seamGlue = acc.current.isNotEmpty() && endsWithUnescapedBacktick(acc.current)
         val seamUnderscore = acc.current.isNotEmpty() && endsWithUnescapedUnderscore(acc.current)
-        val rendered = renderInlineGroup(listOf(node), options, seamGlue, seamUnderscore)
+        val rendered = renderInlineGroup(unit, options, seamGlue, seamUnderscore)
         if (acc.current.length + rendered.length <= maxLength) {
             acc.appendRendered(rendered)
             // An empty render (a lone comment) leaves current exactly the lead — the
             // marker's bare-piece protection must survive it
             if (rendered.isNotEmpty()) lead = 0
         } else {
-            if (lead > 0 && rendered.length <= maxLength) {
-                // current is exactly the un-glued lead and the node fits once the lead
-                // is dropped: drop it rather than flatten the node to escaped text
-                acc.current.setLength(0)
-                lead = 0
-            } else if (lead == 0 && acc.current.isNotEmpty()) {
+            if (lead == 0 && acc.current.isNotEmpty()) {
                 // current holds real content (the lead, if any, glued at its front —
-                // the marker's own shape): it ships before the node continues on fresh
+                // the marker's own shape): it ships before the unit continues on fresh
                 // ground
                 acc.flushRaw()
             }
             if (rendered.length <= maxLength && acc.current.isEmpty()) {
-                // The seam state no longer applies here: current is empty, so the node
+                // The seam state no longer applies here: current is empty, so the unit
                 // starts a fresh chunk where nothing can glue onto it — re-render
                 // without the degradation the seam had forced (a suppressed code
                 // delimiter, a silent underscore opener) whenever one was applied. The
                 // seam-degraded render stays as the fallback for the case its shorter
-                // output is the only one that fits
+                // output is the only one that fits. Unreachable behind a still-un-glued
+                // lead: the unit ships flattened with the marker kept instead — dropping
+                // the marker to keep one unit's rendered structure silently un-headed
+                // the heading's chunks at any limit the unit alone fit (the README pins
+                // marker drops to the tiny limits no seam can reserve the width at)
                 val fresh =
                     if (seamGlue || seamUnderscore) {
-                        renderInlineGroup(listOf(node), options)
+                        renderInlineGroup(unit, options)
                     } else {
                         rendered
                     }
                 acc.appendRendered(if (fresh.length <= maxLength) fresh else rendered)
             } else {
-                // isNotBlank keeps the nothing-content skip; a mid-group node's edge
-                // spaces (" c" after an emphasis, say) are content and stay untrimmed
-                val text = plainText(listOf(node))
-                if (text.isNotBlank()) flattenWithLead(acc.current.toString(), text, maxLength, acc)
+                // isNotBlank keeps the nothing-content skip; a mid-group unit's edge
+                // spaces (" c" after an emphasis, say) are content and stay untrimmed.
+                // A blank-rendering unit behind the still-un-glued lead drops the marker
+                // with it — left stranded, the prefix flushed raw as its own over-limit
+                // piece at tiny limits (the bare-marker shape no path produces)
+                val text = plainText(unit)
+                if (text.isNotBlank()) {
+                    flattenWithLead(acc.current.toString(), text, maxLength, acc)
+                } else if (lead > 0 && acc.current.length == lead) {
+                    acc.current.setLength(0)
+                }
             }
             lead = 0
         }
+        nodeIndex = end + 1
     }
 }
 

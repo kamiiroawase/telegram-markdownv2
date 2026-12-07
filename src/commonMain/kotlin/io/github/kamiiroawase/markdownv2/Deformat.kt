@@ -72,6 +72,19 @@ internal fun deformat(rendered: String): String {
             }
 
             char == '\n' -> {
+                // The expandability mark of an expandable quote: an unmatched "||" that is
+                // the very last thing on a quote line (nothing appended to the output
+                // after its run) is markup the server consumes — tdlib reads a spoiler
+                // opening in the last two characters of a quote's final line as
+                // ExpandableBlockQuote — so it drops from the plain text like every other
+                // marker. Content followed by more text on the same line keeps its
+                // markers (the position test separates the mark from a real spoiler run)
+                if (lineQuoteDepth > 0) {
+                    val top = openMarkers.lastOrNull()
+                    if (top != null && top.marker == "||" && top.position == sb.length) {
+                        openMarkers.removeLast()
+                    }
+                }
                 sb.append(char)
                 val line = scanLineStart(rendered, index + 1, sb)
                 index = line.index
@@ -82,6 +95,14 @@ internal fun deformat(rendered: String): String {
                 sb.append(char)
                 index++
             }
+        }
+    }
+    // The mark may also close the whole render (the quote is the last block): same test
+    // at end of input, before the unmatched-marker reinsertion would resurrect it
+    if (lineQuoteDepth > 0) {
+        val top = openMarkers.lastOrNull()
+        if (top != null && top.marker == "||" && top.position == sb.length) {
+            openMarkers.removeLast()
         }
     }
     reopenUnmatched(sb, openMarkers)
@@ -684,5 +705,9 @@ internal fun splitsCleanlyPerLine(piece: String): Boolean {
             return false
         }
     }
-    return !inFence && !inCodeSpan && !inLabel && !inUrl && markers.isEmpty()
+    // A single unmatched "||" on the final line is the expandability mark of an expandable
+    // quote tail (the visitors never leave a spoiler unclosed elsewhere — every piece is
+    // balanced) — the mark rides the last line's content and per-line splitting keeps it
+    return !inFence && !inCodeSpan && !inLabel && !inUrl &&
+        (markers.isEmpty() || (markers.size == 1 && markers.last().marker == "||"))
 }

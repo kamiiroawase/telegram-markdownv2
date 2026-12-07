@@ -341,6 +341,9 @@ private fun shrinkEntityParagraph(
     val parts = EntityBuilder()
     parts.appendVerbatim(prefix)
     val group = mutableListOf<Node>()
+    // Cross-group closers drop before any render: a group renders on its own here, where
+    // the closer would literalize into visible junk (see InlineTagPairs)
+    val pairs = inlineTagPairsOf(node)
     var child = node.firstChild
     while (child != null) {
         if (child is SoftLineBreak || child is HardLineBreak) {
@@ -350,7 +353,7 @@ private fun shrinkEntityParagraph(
             if (parts.length > 0 && parts.length + 1 <= budget) {
                 parts.appendVerbatim("\n")
             }
-        } else {
+        } else if (!pairs.crossGroupClosers.contains(child)) {
             group += child
         }
         child = child.next

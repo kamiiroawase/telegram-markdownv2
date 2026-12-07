@@ -24,15 +24,18 @@ import org.commonmark.node.OrderedList
  * the visitor itself (renderChild for structure, enterInline for inline emphasis).
  * [inListItem] tells the visitor the render sits inside a list item body, where quote
  * markers cannot reach a line start and a blockquote degrades to its children's content
- * (see Visitor.inListItem).
+ * (see Visitor.inListItem). [nestedInQuote] tells it the render sits inside an enclosing
+ * quote, where a nested quote keeps its lead but drops its expandable tail (see
+ * Visitor.nestedInQuote).
  */
 internal fun renderBlock(
     node: Node,
     depth: Int,
     options: RenderOptions,
     inListItem: Boolean = false,
+    nestedInQuote: Boolean = false,
 ): String {
-    val visitor = Visitor(depth, options, inListItem = inListItem)
+    val visitor = Visitor(depth, options, inListItem = inListItem, nestedInQuote = nestedInQuote)
     node.accept(visitor)
     return visitor.output().trimEnd('\n')
 }

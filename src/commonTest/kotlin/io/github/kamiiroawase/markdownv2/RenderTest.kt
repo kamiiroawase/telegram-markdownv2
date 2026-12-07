@@ -1955,13 +1955,13 @@ class RenderTest {
         // "Character ']' is reserved"). The lead now lifts every closer family past
         // the quote like any other quote line
         val bold = MarkdownV2.render("<b>x\n\n<blockquote expandable>\nq\n</blockquote>")
-        assertEquals("*x\n\n**> q\n*", bold)
+        assertEquals("*x\n\n**> q||\n*", bold)
         assertTelegramParseable(bold, "expandableQuoteLeadBold")
         val italic = MarkdownV2.render("<i>x\n\n<blockquote expandable>\nq\n</blockquote>")
-        assertEquals("_x\n\n**> q\n_", italic)
+        assertEquals("_x\n\n**> q||\n_", italic)
         assertTelegramParseable(italic, "expandableQuoteLeadItalic")
         val anchor = MarkdownV2.render("<a href=\"https://e.com\">label\n\n<blockquote expandable>\nq\n</blockquote>")
-        assertEquals("[label\n\n**> q\n](https://e.com)", anchor)
+        assertEquals("[label\n\n**> q||\n](https://e.com)", anchor)
         assertTelegramParseable(anchor, "expandableQuoteLeadAnchor")
         // The empty expandable quote is the bare "**>" line — the same lead applies
         val empty = MarkdownV2.render("<b>x\n\n<blockquote expandable>\n</blockquote>")

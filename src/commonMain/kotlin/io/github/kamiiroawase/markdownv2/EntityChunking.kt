@@ -413,7 +413,10 @@ private fun chunkEntityParagraph(
 ) {
     acc.appendRendered("", EntityText(prefix, emptyList()))
     var bare = prefix.length
-    for (group in lineGroups(node)) {
+    // The paragraph's tag-pair structure: the groups come without the cross-group
+    // closers (lineGroupsOf), and the inline seam renders each in-group pair as one unit
+    val pairs = inlineTagPairsOf(node)
+    for (group in lineGroupsOf(node, pairs)) {
         if (group.isEmpty()) continue
         val rendered = renderEntityInlineGroup(group, options)
         if (rendered.text.isEmpty()) continue
@@ -428,7 +431,7 @@ private fun chunkEntityParagraph(
             if (acc.length + rendered.text.length <= maxLength) {
                 acc.appendRendered("", rendered)
             } else {
-                chunkEntityInlineGroup(group, maxLength, options, acc)
+                chunkEntityInlineGroup(group, maxLength, options, acc, pairs)
                 bare = 0
             }
         }
@@ -444,69 +447,77 @@ private fun chunkEntityParagraph(
     }
 }
 
-// Soft/hard breaks delimit line groups; consecutive breaks cannot occur in CommonMark
-private fun lineGroups(node: Node): List<List<Node>> {
-    val groups = mutableListOf<List<Node>>()
-    val group = mutableListOf<Node>()
-    var child = node.firstChild
-    while (child != null) {
-        if (child is SoftLineBreak || child is HardLineBreak) {
-            groups += group.toList()
-            group.clear()
-        } else {
-            group += child
-        }
-        child = child.next
-    }
-    groups += group.toList()
-    return groups
-}
-
 /**
- * A line group larger than the message: pack whole inline nodes; a single node larger
- * than the message flattens to plain text. Each node renders through its own visitor, so
- * a boundary between nodes never splits a range — and ranges need no delimiter-glue
- * state across the seam: plain concatenated pieces are always valid.
+ * A line group larger than the message: pack whole inline units; a single unit larger
+ * than the message flattens to plain text. A unit is one node — or, when [pairs] marks a
+ * balanced raw HTML tag pair in this group, everything from the opener through its closer,
+ * a cross-group pair's opener through its group's end (see InlineTagPairs): a unit that
+ * fits keeps its link or formatting as real ranges, one
+ * that does not flattens with the link target intact. Each unit renders through its own
+ * visitor, so a boundary between units never splits a range — and ranges need no
+ * delimiter-glue state across the seam: plain concatenated pieces are always valid.
  */
 private fun chunkEntityInlineGroup(
     nodes: List<Node>,
     maxLength: Int,
     options: RenderOptions,
     acc: EntityChunkAccumulator,
+    pairs: InlineTagPairs,
 ) {
     // Length of the un-glued lead current starts with (a heading prefix, or 0 when it
     // starts empty); 0 from the moment any real content packs. Tracked by flag, not by
     // length — a length comparison cannot tell "the lead" from "content exactly as long
     // as the lead was", because the lead-drop branch deliberately reuses the lead's room
     var lead = acc.length
-    for (node in nodes) {
-        val rendered = renderEntityInlineGroup(listOf(node), options)
+    var nodeIndex = 0
+    while (nodeIndex < nodes.size) {
+        val node = nodes[nodeIndex]
+        // The unit runs from this node through its matching closer (the same group — the
+        // pair scan never spans groups), or is the node alone. A cross-group pair's
+        // opener is the one wider shape: its closer sits in a later group, so the unit
+        // runs to THIS group's end — everything after rides inside the entity the opener
+        // opened, the visitor's completion closing it at the group boundary (the exact
+        // shape the group-fit path above ships). Splitting at the opener instead would
+        // render it alone, its blank label degrading to the bare URL with the real
+        // label stranded plain in the next piece
+        val end =
+            pairs.runEnd[node]?.let { closer -> nodes.indexOfFirst { it === closer } }
+                ?: if (node in pairs.crossGroupOpeners) nodes.size - 1 else nodeIndex
+        val unit: List<Node> = if (end > nodeIndex) nodes.subList(nodeIndex, end + 1) else listOf(node)
+        val rendered = renderEntityInlineGroup(unit, options)
         if (acc.length + rendered.text.length <= maxLength) {
             acc.appendRendered("", rendered)
             // An empty render (a lone comment) leaves current exactly the lead — the
             // marker's bare-piece protection must survive it
             if (rendered.text.isNotEmpty()) lead = 0
         } else {
-            if (lead > 0 && rendered.text.length <= maxLength) {
-                // current is exactly the un-glued lead and the node fits once the lead
-                // is dropped: drop it rather than flatten the node to plain text
-                acc.current.sb.setLength(0)
-                acc.current.entities.clear()
-                acc.verbatimTail = false
-                lead = 0
-            } else if (lead == 0 && !acc.isEmpty()) {
+            if (lead == 0 && !acc.isEmpty()) {
                 // current holds real content (the lead, if any, glued at its front):
-                // it ships before the node continues on fresh ground
+                // it ships before the unit continues on fresh ground
                 acc.flushRaw()
             }
             if (rendered.text.length <= maxLength && acc.isEmpty()) {
                 acc.appendRendered("", rendered)
             } else {
-                val text = plainText(listOf(node))
-                if (text.isNotBlank()) flattenEntityWithLead(acc.current.build().text, text, maxLength, acc)
+                // Unreachable behind a still-un-glued lead: the unit ships flattened with
+                // the marker kept — dropping the marker to keep one unit's rendered
+                // structure silently un-headed the heading's chunks at any limit the unit
+                // alone fit (the README pins marker drops to the tiny limits no seam can
+                // reserve the width at). A blank-rendering unit behind the still-un-glued
+                // lead drops the marker with it — left stranded, the prefix flushed raw
+                // as its own over-limit piece at tiny limits
+                val text = plainText(unit)
+                if (text.isNotBlank()) {
+                    flattenEntityWithLead(acc.current.build().text, text, maxLength, acc)
+                } else if (lead > 0 && acc.length == lead) {
+                    acc.current.sb.setLength(0)
+                    acc.current.entities.clear()
+                    acc.verbatimTail = false
+                }
             }
             lead = 0
         }
+        nodeIndex = end + 1
     }
 }
 

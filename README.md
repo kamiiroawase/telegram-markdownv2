@@ -135,10 +135,13 @@ val first = sendMessage(pages[0].text)
     .sendReturning(user, bot)
     .getOrNull() ?: return
 
-// 翻页按钮的回调里：
-editMessageText(first.messageId, pages[++page].text)
-    .entities(pages[page].entities.map { it.toKtgram() })
-    .send(user, bot)
+// 翻页按钮的回调里（page 不越界，越界时停在最后一页）：
+if (page < pages.lastIndex) {
+    page++
+    editMessageText(first.messageId, pages[page].text)
+        .entities(pages[page].entities.map { it.toKtgram() })
+        .send(user, bot)
+}
 ```
 
 其他框架同理：任何能设 `parse_mode` 或传 `entities` 的 Bot API 客户端（ktor、ktor-client 裸调 REST 也行）都可以直接消费这三个入口的输出——`entitiesJson()` 就是请求体里 `entities` 字段的现成值。
@@ -154,10 +157,10 @@ editMessageText(first.messageId, pages[++page].text)
 - 超长内容先完整渲染再收缩（两遍策略）；截断收缩按重试收敛，最坏 O(n²)——4096 默认上限下无感
 - MarkdownV2 不是普通 Markdown：`__` 是下划线不是粗体，不要把渲染结果再当普通 Markdown 二次加工
 - 官方 task-list / autolink 扩展的后处理器递归遍历块树，深嵌套输入会栈溢出（mingwX64 实测 1500 层引用）——默认集合挂的是库内行为对齐的迭代版替代品（internal 实现，产出与官方一致的节点类型）；footnotes 官方版无此问题，直接采用
-- HTML 端的块级输入 HTML（`<div>` 等）仍降级为 `<pre>` 转义文本，不透传；唯一例外是块级的 `<blockquote>` / `<blockquote expandable>`（开标签独占一行、闭标签是块内最后一行，内容按 Markdown 内联解析）——映射为真正的引用块，三格式分别输出 `>` / `**>` 行首标记（`**` 只在首行，符合官方语法）、`<blockquote>` / `<blockquote expandable>` 包装标签与 `blockquote` / `expandable_blockquote` 实体；引用嵌套按各格式既有规则展平，entities 端沿用"引用套引用"的已知重叠（见下）；`render(document)` 系列不重写调用方自带的 AST，该拼写只对库内解析的字符串入口生效
+- HTML 端的块级输入 HTML（`<div>` 等）仍降级为 `<pre>` 转义文本，不透传；唯一例外是块级的 `<blockquote>` / `<blockquote expandable>`（开标签独占一行、闭标签是块内最后一行，内容按 Markdown 内联解析）——映射为真正的引用块，MarkdownV2 端输出 `**>` 行首标记（`**` 只在首行，把它与前面的引用隔开）与**末行行尾的 `||` 可展开标记**（tdlib 以引用最后一行结尾的 `||` 判定 `expandable_blockquote`，缺了它整条引用按普通引用送达）、HTML 端输出 `<blockquote>` / `<blockquote expandable>` 包装标签、entities 端输出 `blockquote` / `expandable_blockquote` 实体；分片时 `||` 随末片携带（每片宽度已预留），截断放不下时按普通引用送达（较小的损失）；引用嵌套按各格式既有规则展平，entities 端沿用"引用套引用"的已知重叠（见下）；`render(document)` 系列不重写调用方自带的 AST，该拼写只对库内解析的字符串入口生效
 - entities 端对引用套引用（`> > x`）产出嵌套的 blockquote 区间——Bot API 格式化规则禁止 blockquote 嵌套，但服务端发送时静默修复（丢弃内层区间），消息照常送达；对原始区间数组做严格校验的消费方需自行去重
 - 分片的"不丢字符"有三个纯空白例外：接缝触发时待拼接的纯空白行丢弃（代码块顶部或中部皆是）；超出单块预算的纯空白代码行整行丢弃；全空白的扁平化分片丢弃（服务端拒绝空白消息）——丢失的都是 Telegram 永远不会显示、或会整条拒收的空白
-- 分片还有一个结构标记例外：上限小到放不下"结构标记 + 一个内容单元"时（自定义的极小 maxLength），列表标记（`• `、`10. `）或标题井号丢弃以保住正文——正文文本永不丢弃，与三格式一致的 lead-drop 取舍（各入口 `renderChunked` 的 KDoc 已注明）；可展开引用的首行 `**` 标记属同一族：分片放得下就随首片携带，极小限额放不下时让位（三格式在该档位一致让位）
+- 分片还有一个结构标记例外：只有上限小到连"结构标记 + 一个转义单元"都放不下时（自定义的极小 maxLength），列表标记（`• `、`10. `）或标题井号才让位给正文——正文文本永不丢弃；稍大的限额上首个放不下的行内节点按转义纯文本携带标记展平（格式降级、标记保留、正文不丢）；可展开引用的首行 `**` 标记属同一族：分片放得下就随首片携带，极小限额放不下时让位（三格式在该档位一致让位）
 - 列表项内的代码块：续行缩进（对齐列表标记宽度）落在 pre 实体内部，三格式显示的代码行都带缩进噪声且互有差异（MarkdownV2 端每行前置标记宽度的空格，HTML/entities 端仅续行缩进）——列表连续性与代码块有效性不可兼得时的既定取舍
 
 ## 开发

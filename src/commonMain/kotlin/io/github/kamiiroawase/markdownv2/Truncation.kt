@@ -104,6 +104,7 @@ private fun shrink(
     retriable: Boolean,
     options: RenderOptions,
     inListItem: Boolean = false,
+    nestedInQuote: Boolean = false,
 ): String =
     when {
         node.isFenceWrappedBlock() -> {
@@ -123,7 +124,7 @@ private fun shrink(
             if (inListItem) {
                 renderBlocks(node.firstChild, budget, depth, retriable, options, inListItem = true)
             } else {
-                shrinkQuote(node, budget, depth, retriable, options)
+                shrinkQuote(node, budget, depth, retriable, options, nestedInQuote)
             }
         }
 
@@ -284,12 +285,22 @@ private fun shrinkQuote(
     depth: Int,
     retriable: Boolean,
     options: RenderOptions,
+    nestedInQuote: Boolean = false,
 ): String {
     // The expandable "**" rides the quote's first placed line (see
     // expandableQuoteMarkerOf): reserved up front so the child arithmetic stays exact,
     // then prepended to whichever piece lands first — the tail path's pieces all open
-    // with their own '>' markers, so the lead glues in front of them alike
+    // with their own '>' markers, so the lead glues in front of them alike. The
+    // expandability mark "||" (see expandableQuoteTailOf) is deliberately NOT reserved:
+    // truncation drops by design, and reserving its two characters tightens every child
+    // budget enough to collapse the shrink retry loop at tight limits — the whole quote
+    // degrading to plain text where a regular quote would have survived. The mark
+    // appends to the surviving prefix's last line only when it fits (checked below); a
+    // truncated quote that cannot hold it ships as a regular quote, the smaller loss.
+    // A nested quote (whose single glued entity the outermost spelling owns) emits
+    // neither end
     val lead = expandableQuoteMarkerOf(quote)
+    val tail = if (nestedInQuote) "" else expandableQuoteTailOf(quote)
     val parts = StringBuilder()
     var node = quote.firstChild
     while (node != null) {
@@ -299,7 +310,7 @@ private fun shrinkQuote(
         val remaining = budget - head.length - parts.length - separator.length
         if (remaining <= 0) break
 
-        val rendered = renderBlock(node, depth + 1, options)
+        val rendered = renderBlock(node, depth + 1, options, nestedInQuote = true)
         // A blank-rendering child is no-content and skips — leading, mid-sequence and
         // trailing alike — exactly as visit(blockQuote) and chunkQuote skip it. The
         // blank line between quote paragraphs belongs to the "\n>\n" join between the
@@ -322,6 +333,9 @@ private fun shrinkQuote(
             break
         }
     }
+    if (parts.isEmpty()) return ""
+    // The mark closes the last placed line; without room for it the quote ships regular
+    if (tail.isNotEmpty() && parts.length + tail.length <= budget) parts.append(tail)
     return parts.toString()
 }
 
@@ -357,7 +371,7 @@ private fun shrinkQuoteTail(
             val remainingHere = budget - parts.length - separator.length
             if (remainingHere <= 0) break
 
-            val block = renderBlock(current, depth + 1, options)
+            val block = renderBlock(current, depth + 1, options, nestedInQuote = true)
             // Blank-rendering children skip here too — the "\n>\n" join between the
             // surviving pieces carries the blank line (see shrinkQuote)
             if (block.isBlank()) {
@@ -368,7 +382,7 @@ private fun shrinkQuoteTail(
                 parts.append(separator).append(prefixQuoteLevel(current is BlockQuote, block))
                 current = current.next
             } else {
-                val shrunk = shrink(current, remainingHere, depth + 1, retriable = false, options)
+                val shrunk = shrink(current, remainingHere, depth + 1, retriable = false, options, nestedInQuote = true)
                 if (shrunk.isNotEmpty()) {
                     parts.append(separator).append(prefixQuoteLevel(current is BlockQuote, shrunk))
                 }
@@ -429,6 +443,9 @@ private fun shrinkParagraph(
 
     val sb = StringBuilder(prefix)
     val group = mutableListOf<Node>()
+    // Cross-group closers drop before any render: a group renders on its own here, where
+    // the closer would literalize into visible junk (see InlineTagPairs)
+    val pairs = inlineTagPairsOf(node)
     var child = node.firstChild
     while (child != null) {
         if (child is SoftLineBreak || child is HardLineBreak) {
@@ -443,7 +460,7 @@ private fun shrinkParagraph(
             if (sb.isNotEmpty() && sb.length + 1 <= budget) {
                 sb.append('\n')
             }
-        } else {
+        } else if (!pairs.crossGroupClosers.contains(child)) {
             group += child
         }
         child = child.next

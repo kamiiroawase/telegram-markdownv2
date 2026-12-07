@@ -143,10 +143,13 @@ val first = sendMessage(pages[0].text)
     .sendReturning(user, bot)
     .getOrNull() ?: return
 
-// in the pager button callback:
-editMessageText(first.messageId, pages[++page].text)
-    .entities(pages[page].entities.map { it.toKtgram() })
-    .send(user, bot)
+// in the pager button callback (page stays in bounds, resting on the last page):
+if (page < pages.lastIndex) {
+    page++
+    editMessageText(first.messageId, pages[page].text)
+        .entities(pages[page].entities.map { it.toKtgram() })
+        .send(user, bot)
+}
 ```
 
 Any other framework works the same way: every Bot API client that can set `parse_mode`
@@ -165,10 +168,10 @@ output directly — `entitiesJson()` is the ready-made value for the request bod
 - Over-length content renders fully first, then shrinks (two passes); the shrink retry loop is worst-case O(n²) — negligible at the default 4096 limit
 - MarkdownV2 is not plain Markdown: `__` is underline, not bold; don't post-process rendered output as ordinary Markdown
 - The upstream task-list and autolink extensions post-process with recursive tree walks that stack-overflow on deeply nested input (measured on mingwX64 at a 1500-level quote chain) — the default set installs this library's behavior-matched iterative stand-ins (internal implementations emitting the same node types); the official footnotes extension has no such recursion and is used as-is
-- The HTML side still degrades block-level input HTML (`<div>` and friends) to escaped text inside a `<pre>` instead of passing it through; the one exception is the block-level `<blockquote>` / `<blockquote expandable>` (the open tag on its own line, the closing tag the block's last line, the content parsed as inline Markdown) — it maps to a real block quote, the three formats emitting `>` / `**>` line markers (the `**` on the first line only, per the official grammar), `<blockquote>` / `<blockquote expandable>` wrappers and `blockquote` / `expandable_blockquote` entities; nested quotes flatten by each format's existing rules, and the entities side keeps its known quote-in-quote overlap (below); the `render(document)` overloads rewrite nothing on a caller-supplied AST, so the spelling applies to the string entry points the library parses itself
+- The HTML side still degrades block-level input HTML (`<div>` and friends) to escaped text inside a `<pre>` instead of passing it through; the one exception is the block-level `<blockquote>` / `<blockquote expandable>` (the open tag on its own line, the closing tag the block's last line, the content parsed as inline Markdown) — it maps to a real block quote: the MarkdownV2 side emits the `**>` line marker (the `**` on the first line only, separating the quote from whatever precedes it) plus the **`||` expandability mark ending the last line** (tdlib reads `expandable_blockquote` from a `||` closing the quote's final line — without it the whole quote ships as a regular one), the HTML side the `<blockquote>` / `<blockquote expandable>` wrappers, the entities side `blockquote` / `expandable_blockquote` entities; chunking carries the `||` on the last piece (its width is reserved ahead), truncation ships a regular quote when it cannot fit (the smaller loss); nested quotes flatten by each format's existing rules, and the entities side keeps its known quote-in-quote overlap (below); the `render(document)` overloads rewrite nothing on a caller-supplied AST, so the spelling applies to the string entry points the library parses itself
 - The entities side emits nested blockquote ranges for a quote inside a quote (`> > x`) — the Bot API formatting rules say blockquote entities can't nest, but the server repairs this silently at send time (the inner range drops) and the message delivers; consumers that strictly validate the raw entity array need to deduplicate themselves
 - Chunking has three whitespace-only exceptions to no-character-loss: pending blank lines drop when a code-block seam fires before real content joins them (top or middle alike), a whitespace-only code line longer than the per-chunk budget drops whole, and an all-whitespace flattened piece drops because the server rejects blank messages — everything lost is whitespace Telegram would never display, or would reject the whole message for
-- Chunking has one structural-marker exception on top: at a limit too small to hold a structural marker plus one content unit (a tiny custom maxLength), the list marker ("• ", "10. ") or heading hashes drop so the body text fits — body text itself never drops, the lead-drop trade all three formats make (noted in each entry point's renderChunked KDoc); an expandable quote's first-line "**" flag belongs to the same family — it rides the first piece whenever it fits and yields at the tiny limits (all three formats yield there alike)
+- Chunking has one structural-marker exception on top: only at a limit too small to hold a structural marker plus one escape unit (a tiny custom maxLength) do the list marker ("• ", "10. ") or heading hashes yield to the body text — body text itself never drops; at slightly larger limits an oversized first inline node flattens with the marker kept (formatting degrades, the marker survives, the text stays); an expandable quote's first-line "**" flag belongs to the same family — it rides the first piece whenever it fits and yields at the tiny limits (all three formats yield there alike)
 - A code block inside a list item: the continuation indent (aligned to the list marker's width) lands inside the pre entity, so all three formats display the code lines with indentation noise and differ from each other (the MarkdownV2 side prefixes every line with marker-width spaces; the HTML/entities sides indent continuation lines only) — the pinned trade-off when list continuity and code-block validity can't both hold
 
 ## Development

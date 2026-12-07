@@ -35,15 +35,27 @@ internal fun isExpandableQuote(quote: Node): Boolean = quote.firstChild is Expan
 internal fun blockquoteTypeOf(quote: Node): MessageEntityType =
     if (isExpandableQuote(quote)) MessageEntityType.EXPANDABLE_BLOCKQUOTE else MessageEntityType.BLOCKQUOTE
 
-// The MarkdownV2 shape of an expandable quote: the official grammar marks ONLY the first
-// line ("**>", the two asterisks reading as the empty bold entity that separates an
-// expandable quote from whatever quote precedes it), continuation lines keep their
-// ordinary ">" markers — so the whole quote's render simply carries "**" in front of its
-// first character, every quote line starting with '>' (spaced content, a glued nesting
-// run or the bare separator marker alike). The optional "||" expandability spoiler the
-// documentation offers is deliberately not emitted: without it the quote renders fully
-// expanded, the conservative reading
+// The MarkdownV2 shape of an expandable quote, per the official grammar and tdlib's
+// parse_markdown_v2: the FIRST line carries "**>" (the two asterisks read as the empty
+// bold entity that separates an expandable quote from whatever quote precedes it —
+// harmless anywhere, so the whole render simply carries "**" in front of its first
+// character), and the LAST line ends with the expandability mark "||" — the one shape
+// tdlib reads as ExpandableBlockQuote (a spoiler opening in the last two characters of
+// the quote's final line; without it the quote ships as a regular blockquote). Both are
+// markup the server consumes: the lead hides behind the quote's first line, the mark
+// appends to its last line's content, and neither shows in the displayed text. A nested
+// quote inside another quote never emits either end — the glued-marker form has a single
+// blockquote entity, and the outermost quote's spelling wins (the same rule the
+// flattening lives by)
 internal fun expandableQuoteMarkerOf(quote: Node): String = if (isExpandableQuote(quote)) "**" else ""
+
+// The expandability mark that closes an expandable quote's MarkdownV2 render: "||" must
+// be the last two characters of the quote's last line (tdlib reads the expandable variant
+// only from a spoiler opening right there), so it rides the render's tail — the full
+// render appends it after the joined children, truncation reserves its width and appends
+// it to the surviving prefix, chunking reserves it while any piece is unplaced and
+// appends it to the quote's final piece
+internal fun expandableQuoteTailOf(quote: Node): String = if (isExpandableQuote(quote)) "||" else ""
 
 /** The shape one qualifying HTML block carries. */
 internal class HtmlBlockQuote(

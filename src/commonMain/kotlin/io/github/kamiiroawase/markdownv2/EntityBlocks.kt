@@ -231,22 +231,40 @@ internal fun EntityText.withEntitiesInCloseOrder(): EntityText = copy(entities =
  * silently never reaches a strict consumer. Blockquote pairs keep the documented quote-in-quote
  * overlap (the server's own blockquote repair is separate and the README pins the overlap's
  * existence for strict consumers).
+ *
+ * One pass over the ranges sorted by (offset, wider end first): the pipelines ship only
+ * containment-or-disjoint geometry (crossing shapes carry no order guarantee), so a container
+ * always precedes what it contains and an explicit containment stack answers each same-type
+ * comparison in O(1) — the pairwise double scan this replaces cost O(n²) on entity-dense
+ * documents and dominated the whole entities render there (six-figure ranges measured in
+ * seconds while the string formats stayed in milliseconds). Identical spans never drop each
+ * other (the non-strict containment the close-order contract documents).
  */
 internal fun List<MessageEntity>.withoutSameTypeNesting(): List<MessageEntity> {
     if (size < 2) return this
+    val sorted = indices.sortedWith(compareBy({ this[it].offset }, { -(this[it].offset + this[it].length) }, { it }))
     val dropped = BooleanArray(size)
-    for (outer in indices) {
-        if (dropped[outer]) continue
-        if (this[outer].type !in SPANNING_FORMAT_TYPES) continue
-        val outerStart = this[outer].offset
-        val outerEnd = outerStart + this[outer].length
-        for (inner in indices) {
-            if (inner == outer || dropped[inner]) continue
-            if (this[inner].type != this[outer].type) continue
-            val innerStart = this[inner].offset
-            val innerEnd = innerStart + this[inner].length
-            val strictlyInside = outerStart <= innerStart && innerEnd <= outerEnd && (outerStart < innerStart || outerEnd > innerEnd)
-            if (strictlyInside) dropped[inner] = true
+    // Positions into `sorted` of the spanning-type ranges still open at the scan point —
+    // each strictly contains everything pushed above it
+    val open = ArrayDeque<Int>()
+    for (position in sorted) {
+        val entity = this[position]
+        val end = entity.offset + entity.length
+        while (open.isNotEmpty() && this[open.last()].offset + this[open.last()].length <= entity.offset) {
+            open.removeLast()
+        }
+        if (entity.type in SPANNING_FORMAT_TYPES) {
+            val outer = open.lastOrNull()?.let(this::get)
+            val strictlyInside =
+                outer != null &&
+                    outer.offset <= entity.offset &&
+                    end <= outer.offset + outer.length &&
+                    (outer.offset < entity.offset || outer.offset + outer.length > end)
+            if (outer != null && outer.type == entity.type && strictlyInside) {
+                dropped[position] = true
+            } else {
+                open.addLast(position)
+            }
         }
     }
     if (dropped.none { it }) return this

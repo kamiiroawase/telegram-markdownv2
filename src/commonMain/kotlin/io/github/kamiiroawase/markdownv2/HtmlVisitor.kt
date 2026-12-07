@@ -39,6 +39,17 @@ private sealed interface OpenTag {
     // Opening order: every completion point closes what was opened after the boundary
     // entry, latest-opened first, so completed tags stay properly nested
     val seq: Int
+
+    // Whether a Markdown container visit owns this entry and pops it itself (this
+    // visitor's emphasis, strong, strikethrough and custom-emoji image visits do). An
+    // entry-closing tag search never pops past one: a closer sitting inside that
+    // container — `*<tg-emoji …></tg-emoji>*`, the emphasis wrapping the closer — must
+    // not complete the entry from under it, or the container's own close finds its
+    // entry gone (the ArrayDeque-empty crash the emoji closer's whole-stack search
+    // produced). The HTML twins in Visitor.kt and EntityVisitor.kt read the same
+    // distinction off their html flag (html = false is exactly the container-owned
+    // shape there)
+    val container: Boolean get() = false
 }
 
 // tag: the emitted element name ("b", "i", "u", "s", "code", "tg-spoiler", "tg-emoji");
@@ -61,6 +72,10 @@ private class OpenInlineTag(
     val openLength: Int = 0,
     val merged: Boolean = false,
     val url: String? = null,
+    // See OpenTag.container: this visitor's own emphasis-family and image-emoji visits
+    // own their entries (the image spelling pushes a tag-shaped tg-emoji entry it pops
+    // itself, so html alone cannot tell); only the tag handler's pushes are closable
+    override val container: Boolean = false,
 ) : OpenTag
 
 // An open anchor — a Markdown link, a Markdown image or an HTML <a>: the href ("" when
@@ -465,7 +480,7 @@ internal class HtmlVisitor(
         val seq = nextSeq++
         val openStart = sb.length
         sb.append("<i>")
-        openTags.addLast(OpenInlineTag("i", html = false, seq = seq, openStart = openStart, openLength = 3))
+        openTags.addLast(OpenInlineTag("i", html = false, seq = seq, openStart = openStart, openLength = 3, container = true))
         visitChildren(emphasis)
         completeOpenedAfter(seq)
         // completeOpenedAfter left our entry innermost by construction
@@ -497,7 +512,7 @@ internal class HtmlVisitor(
         val seq = nextSeq++
         val openStart = sb.length
         sb.append("<b>")
-        openTags.addLast(OpenInlineTag("b", html = false, seq = seq, openStart = openStart, openLength = 3))
+        openTags.addLast(OpenInlineTag("b", html = false, seq = seq, openStart = openStart, openLength = 3, container = true))
         visitChildren(strongEmphasis)
         completeOpenedAfter(seq)
         closeInlineTag(openTags.removeLast() as OpenInlineTag, sb)
@@ -529,7 +544,7 @@ internal class HtmlVisitor(
                 val seq = nextSeq++
                 val openStart = sb.length
                 sb.append("<s>")
-                openTags.addLast(OpenInlineTag("s", html = false, seq = seq, openStart = openStart, openLength = 3))
+                openTags.addLast(OpenInlineTag("s", html = false, seq = seq, openStart = openStart, openLength = 3, container = true))
                 visitChildren(customNode)
                 completeOpenedAfter(seq)
                 closeInlineTag(openTags.removeLast() as OpenInlineTag, sb)
@@ -772,6 +787,10 @@ internal class HtmlVisitor(
                         openStart = openStart,
                         openLength = opener.length,
                         url = destination,
+                        // The image visit pops this entry itself (see OpenTag.container):
+                        // a </tg-emoji> closer inside the fallback must not close it from
+                        // under the image
+                        container = true,
                     ),
                 )
                 visitChildren(image)
@@ -881,6 +900,15 @@ internal class HtmlVisitor(
             return
         }
 
+        // <span> is only the tg-spoiler alias: an opening tag must carry
+        // class="tg-spoiler" (tdlib 400s on any other span, so literalizing is the safe
+        // reading), while its closing tag matches by name alone — a closer carries no
+        // attributes, and the matching below pairs it with whichever spoiler spelling
+        // opened
+        if (parts.name == "span" && !parts.closing && extractAttribute(parts.attrs, "class") != "tg-spoiler") {
+            sb.append(escapeHtmlText(tag))
+            return
+        }
         val mapped =
             when (parts.name) {
                 "b", "strong" -> "b"
@@ -888,7 +916,7 @@ internal class HtmlVisitor(
                 "u", "ins" -> "u"
                 "s", "del", "strike" -> "s"
                 "code", "kbd", "samp", "tt" -> "code"
-                "tg-spoiler" -> "tg-spoiler"
+                "tg-spoiler", "span" -> "tg-spoiler"
                 "tg-emoji" -> return renderEmojiTag(tag, parts)
                 else -> null
             }
@@ -972,13 +1000,31 @@ internal class HtmlVisitor(
         // check, or a legal </tg-emoji> would read as id-less and go literal
         if (parts.closing) {
             if (!parts.selfClosing) {
-                val entry = openTags.lastOrNull { it is OpenInlineTag && it.html && it.tag == "tg-emoji" }
+                // The nearer-matching rule of the other closers (renderHtmlInlineTag's
+                // probe), widened by one step: an unclosed tag opened inside the fallback
+                // (an emitting <b>) yields so the emoji closes tight over it — the pinned
+                // fallback shape — while an entry a Markdown container still owns blocks:
+                // the closer sits inside that container (`*<tg-emoji …></tg-emoji>*`, the
+                // emphasis wrapping the closer), and completing it from under the
+                // container left the container's own close removing nothing — the
+                // ArrayDeque-empty crash. The closer goes literal there; the emoji
+                // completes at its own boundary instead
+                var entry: OpenInlineTag? = null
+                for (index in openTags.indices.reversed()) {
+                    val candidate = openTags[index]
+                    if (candidate.container) break
+                    if (candidate is OpenInlineTag && candidate.html && candidate.tag == "tg-emoji") {
+                        entry = candidate
+                        break
+                    }
+                }
                 if (entry != null) {
                     // Whatever opened inside the fallback closes before the emoji does —
                     // the same boundary the image spelling draws (see visit(image)): left
                     // open it would cross the </tg-emoji> boundary into crossed tags, or
-                    // pop under the cast below. completeOpenedAfter leaves the entry
-                    // innermost by construction
+                    // pop under the cast below. The probe blocked every container-owned
+                    // entry, so the completion pops only the yielded run and the emoji is
+                    // innermost again
                     completeOpenedAfter(entry.seq)
                     closeInlineTag(openTags.removeLast() as OpenInlineTag, sb)
                     return

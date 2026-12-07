@@ -102,20 +102,19 @@ private fun chunkHtmlBlockInto(
     }
 }
 
-// The flatten seam's text source: the node's plain text when it carries any, otherwise
-// the de-formatted render — a thematic break renders a visible em-dash line but extracts
-// to no plain text. Deriving the fallback from the render keeps the two in sync by
-// construction; the de-format resolves the render's tags and entities losslessly, and
-// never throws
+// The flatten seam's text source: the de-formatted render — the text the node's own
+// display carries (the plain-text AST extraction drops list markers no node carries;
+// see the MarkdownV2 twin's comment). A thematic break renders a visible em-dash line
+// but extracts to no plain text, so a plain-text-only source skipped it as no-content;
+// the render-derived source keeps the two in sync by construction. The de-format
+// resolves the render's tags and entities losslessly, and never throws
 private fun flattenTextOfHtml(
     node: Node,
     depth: Int,
     options: RenderOptions,
 ): String {
-    val text = plainText(listOf(node))
-    if (text.isNotBlank()) return text
     val rendered = renderHtmlBlock(node, depth, options)
-    return if (rendered.isBlank()) text else deformatHtml(rendered)
+    return if (rendered.isBlank()) "" else deformatHtml(rendered)
 }
 
 // Last-resort seam: fully escaped text is valid HTML at any atomic cut, so unit-boundary
@@ -426,7 +425,10 @@ private fun chunkHtmlParagraph(
     acc.appendRendered(prefix)
     // How much of current is still just the un-glued prefix
     var bare = prefix.length
-    for (group in lineGroups(node)) {
+    // The paragraph's tag-pair structure: the groups come without the cross-group
+    // closers (lineGroupsOf), and the inline seam renders each in-group pair as one unit
+    val pairs = inlineTagPairsOf(node)
+    for (group in lineGroupsOf(node, pairs)) {
         if (group.isEmpty()) continue
         val rendered = renderHtmlInlineGroup(group, options)
         // A group that renders to nothing glues nothing and separates nothing: appending
@@ -444,7 +446,7 @@ private fun chunkHtmlParagraph(
                 acc.appendRendered(rendered)
             } else {
                 // chunkHtmlInlineGroup consumes the still-un-glued prefix, if any
-                chunkHtmlInlineGroup(group, maxLength, options, acc)
+                chunkHtmlInlineGroup(group, maxLength, options, acc, pairs)
                 bare = 0
             }
         }
@@ -474,72 +476,79 @@ internal fun isBlankBeyond(
     return true
 }
 
-// Soft/hard breaks delimit line groups; consecutive breaks cannot occur in CommonMark
-// (a blank line closes the paragraph), so skipped empty groups lose nothing
-private fun lineGroups(node: Node): List<List<Node>> {
-    val groups = mutableListOf<List<Node>>()
-    val group = mutableListOf<Node>()
-    var child = node.firstChild
-    while (child != null) {
-        if (child is SoftLineBreak || child is HardLineBreak) {
-            groups += group.toList()
-            group.clear()
-        } else {
-            group += child
-        }
-        child = child.next
-    }
-    groups += group.toList()
-    return groups
-}
-
 /**
- * A line group larger than the message: pack whole inline nodes; a single node larger than
- * the message flattens to escaped text. Each node renders with its tags completed by its
- * own visitor, so a boundary between nodes never splits a tag pair — the HTML twin of the
- * MarkdownV2 seam, with no delimiter-glue state to hand across (the backslash escapes and
- * underscore markers that force the seam flags there have no HTML counterpart: every
- * concatenated atom is balanced on its own).
+ * A line group larger than the message: pack whole inline units; a single unit larger than
+ * the message flattens to escaped text. A unit is one node — or, when [pairs] marks a
+ * balanced raw HTML tag pair in this group, everything from the opener through its closer,
+ * a cross-group pair's opener through its group's end (see InlineTagPairs): a unit that
+ * fits keeps its link or emphasis whole, one that does
+ * not flattens with the link target intact (`label (url)`). Each unit renders with its
+ * tags completed by its own visitor, so a boundary between units never splits a tag pair
+ * — the HTML twin of the MarkdownV2 seam, with no delimiter-glue state to hand across
+ * (the backslash escapes and underscore markers that force the seam flags there have no
+ * HTML counterpart: every concatenated atom is balanced on its own).
  */
 private fun chunkHtmlInlineGroup(
     nodes: List<Node>,
     maxLength: Int,
     options: RenderOptions,
     acc: ChunkAccumulator,
+    pairs: InlineTagPairs,
 ) {
     // Length of the un-glued lead current starts with (a heading prefix, or 0 when it
     // starts empty); 0 from the moment any real content packs. Tracked by flag, not by
     // length — a length comparison cannot tell "the lead" from "content exactly as long
     // as the lead was", because the lead-drop branch deliberately reuses the lead's room
     var lead = acc.current.length
-    for (node in nodes) {
-        val rendered = renderHtmlInlineGroup(listOf(node), options)
+    var nodeIndex = 0
+    while (nodeIndex < nodes.size) {
+        val node = nodes[nodeIndex]
+        // The unit runs from this node through its matching closer (the same group — the
+        // pair scan never spans groups), or is the node alone. A cross-group pair's
+        // opener is the one wider shape: its closer sits in a later group, so the unit
+        // runs to THIS group's end — everything after rides inside the entity the opener
+        // opened, the visitor's completion closing it at the group boundary (the exact
+        // shape the group-fit path above ships). Splitting at the opener instead would
+        // render it alone, its blank label degrading to the bare URL with the real
+        // label stranded plain in the next piece
+        val end =
+            pairs.runEnd[node]?.let { closer -> nodes.indexOfFirst { it === closer } }
+                ?: if (node in pairs.crossGroupOpeners) nodes.size - 1 else nodeIndex
+        val unit: List<Node> = if (end > nodeIndex) nodes.subList(nodeIndex, end + 1) else listOf(node)
+        val rendered = renderHtmlInlineGroup(unit, options)
         if (acc.current.length + rendered.length <= maxLength) {
             acc.appendRendered(rendered)
             // An empty render (a lone comment) leaves current exactly the lead — the
             // marker's bare-piece protection must survive it
             if (rendered.isNotEmpty()) lead = 0
         } else {
-            if (lead > 0 && rendered.length <= maxLength) {
-                // current is exactly the un-glued lead and the node fits once the lead
-                // is dropped: drop it rather than flatten the node to escaped text
-                acc.current.setLength(0)
-                lead = 0
-            } else if (lead == 0 && acc.current.isNotEmpty()) {
+            if (lead == 0 && acc.current.isNotEmpty()) {
                 // current holds real content (the lead, if any, glued at its front):
-                // it ships before the node continues on fresh ground
+                // it ships before the unit continues on fresh ground
                 acc.flushRaw()
             }
             if (rendered.length <= maxLength && acc.current.isEmpty()) {
                 acc.appendRendered(rendered)
             } else {
-                // isNotBlank keeps the nothing-content skip; a mid-group node's edge
-                // spaces are content and stay untrimmed
-                val text = plainText(listOf(node))
-                if (text.isNotBlank()) flattenWithHtmlLead(acc.current.toString(), text, maxLength, acc)
+                // isNotBlank keeps the nothing-content skip; a mid-group unit's edge
+                // spaces are content and stay untrimmed. Unreachable behind a
+                // still-un-glued lead: the unit ships flattened with the marker kept —
+                // dropping the marker to keep one unit's rendered structure silently
+                // un-headed the heading's chunks at any limit the unit alone fit (the
+                // README pins marker drops to the tiny limits no seam can reserve the
+                // width at). A blank-rendering unit behind the still-un-glued lead drops
+                // the marker with it — left stranded, the prefix flushed raw as its own
+                // over-limit piece at tiny limits
+                val text = plainText(unit)
+                if (text.isNotBlank()) {
+                    flattenWithHtmlLead(acc.current.toString(), text, maxLength, acc)
+                } else if (lead > 0 && acc.current.length == lead) {
+                    acc.current.setLength(0)
+                }
             }
             lead = 0
         }
+        nodeIndex = end + 1
     }
 }
 

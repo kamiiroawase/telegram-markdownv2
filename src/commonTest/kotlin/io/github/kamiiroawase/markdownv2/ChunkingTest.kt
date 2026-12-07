@@ -67,14 +67,17 @@ class ChunkingTest {
     }
 
     @Test
-    fun chunkedHeadingPrefixDroppedWhenFirstNodeFitsWithoutIt() {
-        // The heading's first inline node fits the limit only without its "\# " lead:
-        // dropping the lead and keeping the node's rendered structure beats flattening
-        // the node to escaped text just to keep the marker (a bare "\#" piece remains
-        // the shape never produced either way)
+    fun chunkedHeadingPrefixSurvivesWhenFirstNodeFitsWithoutIt() {
+        // The heading's first inline node fits the limit only with its "\# " lead
+        // flattened to text: the marker rides the flattened text (the README pins marker
+        // drops to the tiny limits no seam can reserve the width at — dropping it to keep
+        // one node's rendered structure silently un-headed the heading's chunks), and the
+        // node's own emphasis yields to the flatten, the same trade every flatten makes
         val pieces = MarkdownV2.renderChunked("# *abcdefghij* " + "z".repeat(30), 12)
-        assertEquals("_abcdefghij_", pieces.first())
-        assertEquals(" " + "z".repeat(30), pieces.drop(1).joinToString(""))
+        assertEquals("\\# abcdefghi", pieces.first())
+        // The flatten cuts at escape-unit boundaries, so the node's last character splits
+        // into the tail piece the following text packs behind
+        assertEquals("j " + "z".repeat(30), pieces.drop(1).joinToString(""))
         pieces.forEach { piece -> assertTrue(piece.length <= 12, "over-long piece: $piece") }
     }
 
@@ -789,9 +792,11 @@ class ChunkingTest {
         // both sides (pre-fix chunk 1 was "> \[^1\]: ```\n>" — "Can't find the end
         // of the PRE entity"). The label line now classifies as the opener; at this
         // tiny limit the pair's budget tier flattens and the label re-seats as
-        // quoted text while the empty fence drops
+        // quoted text while the empty fence drops — the flatten's own blank line
+        // (the dropped fence's block separator) quoting as the bare ">" line the
+        // full render shows between the label and what follows
         val pieces = MarkdownV2.renderChunked("> [^1]: ```\n>   code one\n>   ```", 18)
-        assertEquals(listOf("> \\[^1\\]: ", "> code one", "> ```\n>\n> ```"), pieces)
+        assertEquals(listOf("> \\[^1\\]: \n>\n>", "> code one", "> ```\n>\n> ```"), pieces)
         pieces.forEach { assertTelegramParseable(it, "quoteFootnoteFence") }
     }
 
