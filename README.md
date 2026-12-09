@@ -4,24 +4,55 @@
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.kamiiroawase/telegram-markdownv2.svg)](https://central.sonatype.com/artifact/io.github.kamiiroawase/telegram-markdownv2)
 [![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](LICENSE)
 
-Kotlin Multiplatform 库：把 **CommonMark（含 GFM 表格与删除线）转换为 Telegram MarkdownV2、HTML 或 entities 协议**，并对超长内容做保持结构完整的截断或无损分片（Telegram 消息上限 4096 字符，分片按序发送即可完整送达——文本不丢字符，接缝处格式化按段收口，每段独立可发送）。为 LLM 机器人输出而生——模型回复是任意长度、任意结构的 Markdown，还经常带 Telegram 渲染不了的构造。
+English · [中文版](README.zh-CN.md)
 
-[English version](README.en.md)
+- **Markdown to Telegram, for Kotlin Multiplatform.** CommonMark and GFM in, Telegram MarkdownV2, HTML or entities out, on JVM, Android, JS, Wasm, iOS, macOS, Linux and Windows.
+- **Built for LLM replies.** Anything over Telegram's 4096-character limit is truncated with its structure intact or split into lossless chunks you send in order.
+- **Built not to get rejected.** Tables, raw HTML, blockquotes inside list items and other constructs Telegram can't render degrade gracefully instead of failing the whole message.
 
-## 使用
+### Before and after
 
-发布于 [Maven Central](https://central.sonatype.com/artifact/io.github.kamiiroawase/telegram-markdownv2)，版本跟随 `v*` git tag。支持 Android（minSdk 23）、JVM 11+、JS、Wasm、Linux（x64/Arm64）、macOS（Arm64）、Windows（mingwX64）、iOS（设备与模拟器）。
+Send this LLM reply as-is with `parse_mode = MarkdownV2` and Telegram rejects the whole message with `400 Bad Request: can't parse entities: Character '#' is reserved and must be escaped with the preceding '\'`.
+
+````markdown
+# Nightly build failed
+
+The `deploy` job on **main** broke after PR #4123, see [the log](https://ci.example.com/run/4123):
+
+| Step  | Time  |
+| ----- | ----- |
+| Build | 41.2s |
+| Test  | 3.1s  |
+
+> Retrying in 3.. 2.. 1..
+````
+
+`MarkdownV2.render(reply)` sends it as-is. Bold, inline code, the link and the blockquote render, the table arrives as a monospaced block, and every literal `#` and `.` survives.
+
+````markdown
+\# Nightly build failed
+
+The `deploy` job on *main* broke after PR \#4123, see [the log](https://ci.example.com/run/4123):
+
+```
+| Step  | Time  |
+| ----- | ----- |
+| Build | 41.2s |
+| Test  | 3.1s  |
+```
+
+> Retrying in 3\.\. 2\.\. 1\.\.
+````
 
 ```kotlin
-repositories { mavenCentral() }
-
-dependencies {
-    // KMP 消费方在 commonMain 引用根坐标（Gradle module metadata 自动解析平台变体）；
-    // 需要钉住具体变体时加后缀：-android / -jvm / -js / -wasm-js / -linuxx64 /
-    // -linuxarm64 / -macosarm64 / -mingwx64 / -iosarm64 / -iosx64 / -iossimulatorarm64
-    implementation("io.github.kamiiroawase:telegram-markdownv2:3.1.5")
-}
+implementation("io.github.kamiiroawase:telegram-markdownv2:3.1.5")
 ```
+
+Published on [Maven Central](https://central.sonatype.com/artifact/io.github.kamiiroawase/telegram-markdownv2); versions follow the `v*` git tags.
+
+## Quick start
+
+KMP consumers reference the root coordinate from commonMain (Gradle module metadata resolves the platform variant); to pin a variant, add its suffix: `-android` / `-jvm` / `-js` / `-wasm-js` / `-linuxx64` / `-linuxarm64` / `-macosarm64` / `-mingwx64` / `-iosarm64` / `-iosx64` / `-iossimulatorarm64`. Targets Android (minSdk 23), JVM 11+, JS, Wasm, Linux (x64/Arm64), macOS (Arm64), Windows (mingwX64), iOS (device and simulator).
 
 ```kotlin
 import io.github.kamiiroawase.markdownv2.ChunkDecoration
@@ -30,53 +61,58 @@ import io.github.kamiiroawase.markdownv2.TelegramEntities
 import io.github.kamiiroawase.markdownv2.TelegramHtml
 
 // parse_mode = MarkdownV2
-val text = MarkdownV2.render("**hello** world")                        // 直接发送
-val clipped = MarkdownV2.render(reply, MarkdownV2.MAX_MESSAGE_LENGTH)  // 超限截断，仍是合法 MarkdownV2
-val parts = MarkdownV2.renderChunked(reply)                            // 无损分片，每段 ≤ 4096 且各自合法，按序发送
-val literal = MarkdownV2.escape(userInput)                             // 手动拼 MarkdownV2 时转义动态文本
-val fallback = MarkdownV2.toPlainText(rejectedPart)                    // 被拒收时还原纯文本、不带 parse_mode 重发
+val text = MarkdownV2.render("**hello** world")                        // send as-is
+val clipped = MarkdownV2.render(reply, MarkdownV2.MAX_MESSAGE_LENGTH)  // over-limit truncation, still valid MarkdownV2
+val parts = MarkdownV2.renderChunked(reply)                            // lossless chunks, each <= 4096 and independently valid
+val literal = MarkdownV2.escape(userInput)                             // escape dynamic text when hand-assembling MarkdownV2
+val fallback = MarkdownV2.toPlainText(rejectedPart)                    // de-format a rejected piece, resend without parse_mode
 
-// parse_mode = HTML —— 三个入口共享解析器、RenderOptions 与截断/分片语义
-val html = TelegramHtml.render("**hello** <tg-spoiler>world</tg-spoiler>")   // tg-spoiler、tg-emoji 原样透传
-val htmlParts = TelegramHtml.renderChunked(reply)                            // 同样无损分片，每段独立合法 HTML
-val htmlLiteral = TelegramHtml.escape(userInput)                             // 文本转义 & < >；属性值由渲染器另转义 "
+// parse_mode = HTML — all three entries share the parser, RenderOptions and the
+// truncation/chunking semantics
+val html = TelegramHtml.render("**hello** <tg-spoiler>world</tg-spoiler>")   // tg-spoiler and tg-emoji pass through
+val htmlParts = TelegramHtml.renderChunked(reply)                            // same lossless chunking, each piece valid HTML
+val htmlLiteral = TelegramHtml.escape(userInput)                             // text escaping for & < >; the renderer also escapes " in attributes
 
-// 不带 parse_mode —— entities 协议：纯文本 + 格式化区间，从根上消灭 400
-val message = TelegramEntities.render(reply)          // EntityText(text = 纯显示文本, entities = 区间列表)
-sendMessage(text = message.text, entities = message.entities)   // 裸调 REST 时 entitiesJson() 即 entities 字段现成值
-val messageParts = TelegramEntities.renderChunked(reply)   // 同样无损分片，每段实体的偏移按段重基准
+// no parse_mode — the entities protocol: plain text plus formatting ranges; the
+// whole class of parse failures cannot arise
+val message = TelegramEntities.render(reply)          // EntityText(text = plain display text, entities = ranges)
+sendMessage(text = message.text, entities = message.entities)   // for a raw REST body, entitiesJson() is the ready-made field value
+val messageParts = TelegramEntities.renderChunked(reply)   // same lossless chunking, offsets re-based per piece
 
-// 分片装饰：每片带头尾（页码 / 签名），三个入口都有对应重载
+// Chunk decoration: a header/footer on every piece (page counters, signatures) —
+// all three entry points carry the overload
 val pages = MarkdownV2.renderChunked(
     reply,
-    decoration = ChunkDecoration(header = { i, n -> "第 ${i + 1}/$n 页\n\n" }),
+    decoration = ChunkDecoration(header = { i, n -> "Part ${i + 1}/$n\n\n" }),
 )
 ```
 
-- 官方 18 个特殊字符加反斜杠共 19 个全量转义；行内代码 / 代码块 / 链接 URL 按各自规则转义
-- `<tg-spoiler>` 映射为原生 `||…||` 剧透标记，`<tg-emoji emoji-id="…">` 与 Bot API 自身的自定义 emoji 写法 `![后备](tg://emoji?id=…)`（图片语法）都映射为 `![后备](tg://emoji?id=…)`——三种输出格式均支持自定义 emoji 与剧透
-- 不支持的构造自动降级：表格转等宽对齐的代码块（单元格截断上限与字符宽度度量可经 `RenderOptions` 定制；单元格文本里的裸 `|` 以全角 `｜` 代替——管道布局无法转义，裸管道会被误读为列边界）、HTML 块映射为实体或字面文本、列表项内的引用块降级为原内容（Bot API 只接受行首的未转义 `>`，跟在列表标记或续行缩进后的 `>` 会导致整条消息被 400 拒收）、会与相邻 `_`/`__` 标记粘连的下划线族强调降级（解析器会把紧贴的 `_`/`__` 重新配对成无法闭合的实体）
-- 截断与分片保结构：代码围栏闭合、未闭合实体补全、引用与列表前缀逐行保留，绝不劈开转义序列和代理对；结构化内容完全放不下时回退为转义纯文本
-- 输入侧默认启用任务列表（`- [ ]`/`- [x]`，标记按字面回写）、autolink（裸 URL/邮箱自动成链接）与脚注（引用与定义标签保持可见）；需要更多扩展（heading-anchor、ins 等）时在 `MarkdownV2.defaultExtensions` 之上传入自建 `Parser`，未知扩展节点按纯内容遍历，不崩溃
+- All 19 escapable characters (Telegram's 18 official special characters plus the backslash) escaped; inline code / code blocks / link URLs follow their own escaping rules
+- `<tg-spoiler>` maps to the native `||…||` spoiler markers, `<tg-emoji emoji-id="…">` and the Bot API's own custom emoji spelling `![fallback](tg://emoji?id=…)` (the image syntax) both map to `![fallback](tg://emoji?id=…)` — all three output formats support custom emoji and spoilers
+- Unsupported constructs degrade gracefully: tables become aligned code blocks (cell cap and display-width measure configurable via `RenderOptions`; a literal `|` in cell text stands in as the fullwidth `｜` — the pipe layout admits no escaping, and a bare pipe would read as a column edge), HTML maps to entities or literal text, a blockquote inside a list item degrades to its content (the Bot API accepts an unescaped `>` only at a line start — one behind a list marker or continuation indent gets the whole message rejected with 400), and underscore-family emphasis that would glue onto a neighboring `_`/`__` marker degrades (the parser re-pairs touching markers into entities it cannot close)
+- Truncation and chunking preserve structure: code fences close, unclosed entities complete, quote and list prefixes survive line by line, escape sequences and surrogate pairs never split; when nothing structural fits, the fallback is escaped plain text
+- The input side enables task lists (`- [ ]`/`- [x]`, markers spelled back out as text), autolink (bare URLs/emails become links) and footnotes (references and definition labels stay visible) by default; pass a custom `Parser` built on top of `MarkdownV2.defaultExtensions` for more extensions (heading-anchor, ins, …) — unknown extension nodes traverse as plain content without crashing
 
-### HTML 端的差异
+### How the HTML side differs
 
-- 转义处处一致：文本中 `&` `<` `>`，属性值中另加 `"`——没有 MarkdownV2 那套按上下文收窄的规则
-- 引用是 `<blockquote>` 包装标签而非行首 `>` 前缀，因此**列表项内的引用保留引用格式**（MarkdownV2 端只能降级；引用内部经列表结构再套的引用除外——Bot API 格式化规则禁止 blockquote 嵌套，此时降级为段落并入外层引用）；全空的引用不输出（MarkdownV2 端保留一个裸 `>` 标记）
-- 行内输入 HTML 中的 `<tg-spoiler>` 与带数字 `emoji-id` 的 `<tg-emoji>` 原样透传，图片写法 `![后备](tg://emoji?id=…)`（Bot API 自身的自定义 emoji 语法）映射为 `<tg-emoji>`；代码围栏带语言时映射为 `<pre><code class="language-x">`（Telegram 据此做语法高亮，语言名限 ASCII——超出该属性语法的语言降级为无语言 `<pre>`）
-- 分片的下限是 5 字符（一个转义单元 `&amp;` 的长度，对应 `TelegramHtml.MIN_CHUNK_LENGTH`）；低于它返回完整渲染单片
+- Escaping is uniform everywhere: `&`, `<`, `>` in text, `"` additionally in attribute values — none of MarkdownV2's context-narrowed rules
+- A quote is a `<blockquote>` wrapper tag rather than a line-start `>` prefix, so **a quote inside a list item keeps its formatting** (the MarkdownV2 side must degrade it; a quote reached behind list structure INSIDE another quote is the one exception — Bot API formatting rules bar blockquote nesting, so it degrades to its paragraphs and joins the outer wrapper); an all-blank quote renders nothing (the MarkdownV2 side keeps a bare `>` marker)
+- `<tg-spoiler>` and `<tg-emoji emoji-id="…">` from inline input HTML pass through as-is, and the custom emoji image spelling `![fallback](tg://emoji?id=…)` maps to `<tg-emoji>`; a fenced code block with a language maps to `<pre><code class="language-x">` (which Telegram syntax-highlights — the language is limited to ASCII; anything outside the attribute's grammar degrades to a language-less `<pre>`)
+- Chunking needs room for one escape unit — 5 characters, an `&amp;` (`TelegramHtml.MIN_CHUNK_LENGTH`); below that the full render returns as a single chunk
 
-### entities 端的差异
+### How the entities side differs
 
-- 文本就是 Telegram 显示的原文，没有任何转义规则——"400 can't parse entities" 这一类失败不存在，纯文本兜底不再需要。链接 URL 按 Bot API 自己的规则预校验（tdlib `check_link` 的镜像）：服务端会以 400 拒收的 URL——`tel:`、`javascript:`、`ftp://`、相对路径、锚点、无点 host——丢弃链接实体、保留链接文字（空标签降级为裸 URL）
-- 格式走区间而非标记：引用是 blockquote 区间（列表项内照样保留），`<tg-spoiler>`/`<tg-emoji>` 映射为原生 spoiler/custom_emoji 实体，带语言的代码块映射为带 `language` 的 pre 实体
-- 偏移按 Bot API 规则使用 UTF-16 码元——Kotlin 字符串本身就是，`EntityText` 可直接进 `sendMessage(text, entities)`；`entitiesJson()` 输出请求体格式的 JSON 数组（手写序列化，不引依赖）
-- 截断时区间钳制到幸存文本（跨界区间缩短、界外区间丢弃）；分片时结构化格式逐段重建（拆开的引用每段带自己的 blockquote 区间），跨缝的内联区间只留在持有其起点的段里——与两个字符串格式的接缝闭合纪律一致
-- 分片的下限是 2 字符（一个代理对，对应 `TelegramEntities.MIN_CHUNK_LENGTH`）
+- The text is exactly what Telegram displays, with no escaping rules at all — the "400 can't parse entities" class of failures cannot happen, and the plain-text fallback becomes unnecessary rather than automatic. Link URLs validate against the Bot API's own rules (a mirror of tdlib's `check_link`): a URL the server would answer 400 to — `tel:`, `javascript:`, `ftp://`, relative paths, anchors, dot-less hosts — drops the link entity and ships the label text (a blank label degrades to the bare URL)
+- Formatting rides on ranges instead of markup: a quote is a blockquote range (kept inside list items too), `<tg-spoiler>`/`<tg-emoji>` map to native spoiler/custom_emoji entities, and a fenced code block with a language maps to a pre range carrying it
+- Offsets are UTF-16 code units the way the Bot API counts them — which Kotlin strings already are, so an EntityText drops into sendMessage(text, entities) as-is; entitiesJson() emits the request-body JSON array (hand-rolled, no dependency added)
+- Truncation clamps ranges to the surviving text (a straddling range shortens, a fully-beyond one drops); chunking re-establishes structural formatting per piece (a split quote carries a blockquote range on every piece) while an inline range straddling a seam stays in the piece holding its start — the same seam discipline the string formats apply
+- Chunking needs room for one surrogate pair — 2 characters (`TelegramEntities.MIN_CHUNK_LENGTH`)
 
-## 集成（ktgram）
+## Integration (ktgram)
 
-[ktgram](https://github.com/vendelieu/telegram-bot)（`eu.vendeli:telegram-bot`）的 action 上可以直接接线三种格式——`options { parseMode = ... }` 或 `entities(...)`（版本与 DSL 细节以 ktgram 文档为准）：
+Wiring the three formats into [ktgram](https://github.com/vendelieu/telegram-bot)
+(`eu.vendeli:telegram-bot`) is a matter of `options { parseMode = ... }` or
+`entities(...)` on its actions (versions and DSL details per ktgram's docs):
 
 ```kotlin
 import eu.vendeli.tgbot.api.message.sendMessage
@@ -88,12 +124,12 @@ import io.github.kamiiroawase.markdownv2.MessageEntityType
 import io.github.kamiiroawase.markdownv2.TelegramEntities
 import io.github.kamiiroawase.markdownv2.TelegramHtml
 
-// HTML：parse_mode = HTML
+// HTML: parse_mode = HTML
 sendMessage(TelegramHtml.render(reply))
     .options { parseMode = ParseMode.HTML }
     .send(user, bot)
 
-// entities：不发 parse_mode，直接传区间（字段与 Bot API 一致）
+// entities: no parse_mode, ranges passed straight through (fields match the Bot API)
 fun TmMessageEntity.toKtgram() = MessageEntity(
     type = when (type) {
         MessageEntityType.BOLD -> EntityType.Bold
@@ -121,12 +157,14 @@ sendMessage(formatted.text)
     .send(user, bot)
 ```
 
-**分页编辑模式**：把分片 + 装饰与 `editMessageText` 组合，一条消息原地翻页，而不是连发一串——先发第一页，把返回的 `Message` 存下，翻页时编辑它：
+**The pagination-edit pattern**: combine chunking + decoration with `editMessageText`
+to page through one message in place instead of sending a burst — send page one, keep
+the returned `Message`, edit it on navigation:
 
 ```kotlin
 val pages = TelegramEntities.renderChunked(
     reply,
-    decoration = ChunkDecoration(footer = { i, n -> if (n > 1) "\n\n第 ${i + 1}/$n 页" else "" }),
+    decoration = ChunkDecoration(footer = { i, n -> if (n > 1) "\n\nPart ${i + 1}/$n" else "" }),
 )
 
 var page = 0
@@ -135,7 +173,7 @@ val first = sendMessage(pages[0].text)
     .sendReturning(user, bot)
     .getOrNull() ?: return
 
-// 翻页按钮的回调里（page 不越界，越界时停在最后一页）：
+// in the pager button callback (page stays in bounds, resting on the last page):
 if (page < pages.lastIndex) {
     page++
     editMessageText(first.messageId, pages[page].text)
@@ -144,39 +182,35 @@ if (page < pages.lastIndex) {
 }
 ```
 
-其他框架同理：任何能设 `parse_mode` 或传 `entities` 的 Bot API 客户端（ktor、ktor-client 裸调 REST 也行）都可以直接消费这三个入口的输出——`entitiesJson()` 就是请求体里 `entities` 字段的现成值。
+Any other framework works the same way: every Bot API client that can set `parse_mode`
+or pass `entities` (ktor, a bare REST client, ...) consumes the three entry points'
+output directly — `entitiesJson()` is the ready-made value for the request body's
+`entities` field.
 
-## 已知限制
+## Known limitations
 
-- 解析后端与 commonmark-java 的行为差异：HTML 块识别较弱（`<!-- -->`、`<!DOCTYPE>` 按段落内联处理）；强调内部的闭合 HTML 标签（如 `*a<b>x</b>*` 中的 `</b>`）不被识别为行内 HTML
-- 超过 100 层的引用 / 列表 / 行内强调平铺为纯文本（防病态输入栈溢出）；平铺的连续块之间没有分隔符，深层内容可能黏连成词。分片与截断执行同一上限——超限的引用链平铺为引用纯文本，不再逐层递归
-- 单条消息的格式化区间上限 100 个（服务端限制，超出部分发送时被静默丢弃）；分片只按字符数切分，不按区间数
-- MarkdownV2 分片：放不下而按行拆分的引用分片，若行内格式（强调/链接/代码）跨软换行，则整片降级为引用转义纯文本——按行拆开会把实体劈成两半、两段都被 Telegram 拒收；格式丢失、字符不丢
-- entities 分片接缝两侧独立渲染未闭合的行内 HTML 标签：同一标签的降级决策在片与全量渲染之间可能不同（字面闭合标签在某片中可见而全量渲染中并入区间；空标签链接在片中降级为裸 URL 而全量渲染中区间延续到文末）。每个片段各自合法、各片段的显示即 Telegram 实际呈现——与字符串格式"跨接缝的 HTML 对降级为字面闭合标签"是同一取舍族
-- 病态深嵌套的主要耗时在上游解析器：数千层嵌套列表（约 4MB 输入）端到端秒级，九成在 commonmark-kotlin 解析；接受不可信输入的服务应自行限制输入规模
-- 超长内容先完整渲染再收缩（两遍策略）；截断收缩按重试收敛，最坏 O(n²)——4096 默认上限下无感
-- MarkdownV2 不是普通 Markdown：`__` 是下划线不是粗体，不要把渲染结果再当普通 Markdown 二次加工
-- 官方 task-list / autolink 扩展的后处理器递归遍历块树，深嵌套输入会栈溢出（mingwX64 实测 1500 层引用）——默认集合挂的是库内行为对齐的迭代版替代品（internal 实现，产出与官方一致的节点类型）；footnotes 官方版无此问题，直接采用
-- HTML 端的块级输入 HTML（`<div>` 等）仍降级为 `<pre>` 转义文本，不透传；唯一例外是块级的 `<blockquote>` / `<blockquote expandable>`（开标签独占一行、闭标签是块内最后一行，内容按 Markdown 内联解析）——映射为真正的引用块，MarkdownV2 端输出 `**>` 行首标记（`**` 只在首行，把它与前面的引用隔开）与**末行行尾的 `||` 可展开标记**（tdlib 以引用最后一行结尾的 `||` 判定 `expandable_blockquote`，缺了它整条引用按普通引用送达）、HTML 端输出 `<blockquote>` / `<blockquote expandable>` 包装标签、entities 端输出 `blockquote` / `expandable_blockquote` 实体；分片时 `||` 随末片携带（每片宽度已预留），截断放不下时按普通引用送达（较小的损失）；引用嵌套按各格式既有规则展平，entities 端沿用"引用套引用"的已知重叠（见下）；`render(document)` 系列不重写调用方自带的 AST，该拼写只对库内解析的字符串入口生效
-- entities 端对引用套引用（`> > x`）产出嵌套的 blockquote 区间——Bot API 格式化规则禁止 blockquote 嵌套，但服务端发送时静默修复（丢弃内层区间），消息照常送达；对原始区间数组做严格校验的消费方需自行去重
-- 分片的"不丢字符"有三个纯空白例外：接缝触发时待拼接的纯空白行丢弃（代码块顶部或中部皆是）；超出单块预算的纯空白代码行整行丢弃；全空白的扁平化分片丢弃（服务端拒绝空白消息）——丢失的都是 Telegram 永远不会显示、或会整条拒收的空白
-- 分片还有一个结构标记例外：只有上限小到连"结构标记 + 一个转义单元"都放不下时（自定义的极小 maxLength），列表标记（`• `、`10. `）或标题井号才让位给正文——正文文本永不丢弃；稍大的限额上首个放不下的行内节点按转义纯文本携带标记展平（格式降级、标记保留、正文不丢）；可展开引用的首行 `**` 标记属同一族：分片放得下就随首片携带，极小限额放不下时让位（三格式在该档位一致让位）
-- 列表项内的代码块：续行缩进（对齐列表标记宽度）落在 pre 实体内部，三格式显示的代码行都带缩进噪声且互有差异（MarkdownV2 端每行前置标记宽度的空格，HTML/entities 端仅续行缩进）——列表连续性与代码块有效性不可兼得时的既定取舍
+- **One message holds at most 100 formatting entities.** That is a server-side cap, and anything beyond it is silently dropped at send time. Chunking splits by characters, not by entity count.
+- **In MarkdownV2 output, a blockquote inside a list item renders as plain item content,** because the Bot API accepts `>` only at a line start. The HTML and entities outputs keep it as a real blockquote.
+- **Chunking is lossless, with narrow exceptions.** Whitespace-only pieces are dropped, and at very small limits list or heading markers give way to body text. In MarkdownV2, inline formatting that crosses a line break inside an oversized quoted piece flattens to plain text. Body text never drops.
+- **Very deep nesting flattens or gets slow.** More than 100 levels of quotes, lists or emphasis flattens to plain text, and pathologically deep input spends seconds in the upstream parser. Cap the input size if you accept untrusted content.
+- **Some input does not survive as formatted output.** Raw block-level HTML becomes escaped text inside `<pre>` (block-level `<blockquote>` is the exception), and a code block inside a list item shows indentation noise.
 
-## 开发
+The complete list, with every edge case, is in the [documentation](https://kamiiroawase.github.io/telegram-markdownv2/), the first section of the API reference's landing page.
+
+## Development
 
 ```bash
 git clone https://github.com/kamiiroawase/telegram-markdownv2.git
 cd telegram-markdownv2
-./gradlew build        # JDK 21+：编译全部 target + 宿主可执行测试 + 格式检查
-./gradlew jvmTest      # 单独跑某个平台
-./gradlew benchmark    # 性能基准：常规消息 ~0.1ms 量级，百万字符 ~10ms；发版时 CI 复跑输出附在 GitHub Release
+./gradlew build        # JDK 21+: all targets + host-runnable tests + format checks
+./gradlew jvmTest      # one platform
+./gradlew benchmark    # perf benchmark: typical messages ~0.1 ms, 1M characters ~10 ms; CI re-runs attach the output to every GitHub Release
 ```
 
-API 参考（Dokka）随 main 分支推送自动部署到 [GitHub Pages](https://kamiiroawase.github.io/telegram-markdownv2/)。
+The API reference (Dokka) deploys to [GitHub Pages](https://kamiiroawase.github.io/telegram-markdownv2/) on every main push; its landing page carries the complete known-limitations list (`docs/known-limitations.md`).
 
-812 个测试——811 个行为级（输入/输出断言）外加 1 个种子化随机文档的性质测试（150 个种子，生成器覆盖强调/代码/链接/引用/列表/任务列表/表格/脚注/autolink/原始 HTML/emoji 的随机组合，对三格式断言全部不变量），全部平台运行；其中 HTML 端的每条输出过一道 tdlib HTML 解析器的规则移植（`assertTelegramHtmlParseable`），MarkdownV2 端同理（`assertTelegramParseable`），entities 端过结构校验（区间在界内、按包含嵌套、按 close order 排列、不劈开代理对）。质量门禁全挂在 `build` 上：Spotless 格式、`explicitApi()` 显式 API、binary-compatibility-validator 公开 API 快照（有意变更时跑 `./gradlew apiDump`）。
+812 tests — 811 behavior-level (input/output assertions) plus one seeded random-document property test (150 seeds, a generator over random combinations of emphasis/code/links/quotes/lists/task lists/tables/footnotes/autolinks/raw HTML/emoji asserting every invariant for all three formats), running on every platform; every HTML-side output passes a port of tdlib's HTML parser rules (`assertTelegramHtmlParseable`), the MarkdownV2 side does likewise (`assertTelegramParseable`), and the entities side passes structural validation (ranges in bounds, nesting by containment, close-order listing, surrogate pairs never split). Quality gates hang off `build`: Spotless formatting, `explicitApi()`, binary-compatibility-validator public-API snapshots (run `./gradlew apiDump` for intentional changes).
 
-## 许可
+## License
 
-[The Unlicense](LICENSE) —— 公共领域，随意使用。
+[The Unlicense](LICENSE) — public domain.

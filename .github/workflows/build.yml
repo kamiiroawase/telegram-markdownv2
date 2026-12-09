@@ -40,8 +40,8 @@ jobs:
         run: |
           COUNT=$(grep -hE '^[[:space:]]*@Test\b' src/commonTest/kotlin/io/github/kamiiroawase/markdownv2/*.kt | wc -l | tr -d ' ')
           test "$COUNT" -gt 0
-          grep -qE "(^|[^0-9])$COUNT 个测试" README.md || { echo "README.md test count is stale — the suite has $COUNT"; exit 1; }
-          grep -qE "(^|[^0-9])$COUNT tests" README.en.md || { echo "README.en.md test count is stale — the suite has $COUNT"; exit 1; }
+          grep -qE "(^|[^0-9])$COUNT tests" README.md || { echo "README.md test count is stale — the suite has $COUNT"; exit 1; }
+          grep -qE "(^|[^0-9])$COUNT 个测试" README.zh-CN.md || { echo "README.zh-CN.md test count is stale — the suite has $COUNT"; exit 1; }
           echo "README test counts match: $COUNT"
 
       - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1

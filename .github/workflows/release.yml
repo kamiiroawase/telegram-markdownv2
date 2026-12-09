@@ -138,7 +138,7 @@ jobs:
       - name: Check README version coordinates match the tag
         uses: ./.github/actions/check-docs-version
         with:
-          docs: README.md README.en.md
+          docs: README.md README.zh-CN.md
           reverse: true
 
       # The README test-count gate the Build workflow runs, re-run here: the tag may
@@ -149,8 +149,8 @@ jobs:
         run: |
           COUNT=$(grep -hE '^[[:space:]]*@Test\b' src/commonTest/kotlin/io/github/kamiiroawase/markdownv2/*.kt | wc -l | tr -d ' ')
           test "$COUNT" -gt 0
-          grep -qE "(^|[^0-9])$COUNT 个测试" README.md || { echo "README.md test count is stale — the suite has $COUNT"; exit 1; }
-          grep -qE "(^|[^0-9])$COUNT tests" README.en.md || { echo "README.en.md test count is stale — the suite has $COUNT"; exit 1; }
+          grep -qE "(^|[^0-9])$COUNT tests" README.md || { echo "README.md test count is stale — the suite has $COUNT"; exit 1; }
+          grep -qE "(^|[^0-9])$COUNT 个测试" README.zh-CN.md || { echo "README.zh-CN.md test count is stale — the suite has $COUNT"; exit 1; }
           echo "README test counts match: $COUNT"
 
       # Publishing-credentials gate before the long build, same spirit as the README

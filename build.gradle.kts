@@ -181,7 +181,17 @@ apiValidation {
 }
 
 // API reference from the KDoc: ./gradlew dokkaGeneratePublicationHtml (CI uploads the
-// result as an artifact); configuration is Dokka's multiplatform defaults
+// result as an artifact); configuration is Dokka's multiplatform defaults, plus the
+// module page: the common source set's includes merge docs/known-limitations.md (a file
+// whose top-level heading is "# Module <name>") into the generated site's landing page —
+// the complete known-limitations list the READMEs link to. Attached to commonMain only:
+// every platform source set depends on it, so the page appears once. The publication-level
+// includes property is accepted but ignored by the generator
+dokka {
+    dokkaSourceSets.named("commonMain") {
+        includes.from("docs/known-limitations.md")
+    }
+}
 
 // The release workflow supplies the GPG key as ORG_GRADLE_PROJECT_signingInMemoryKey and
 // the plugin wires it into Gradle's signing extension by itself (the same property-based
